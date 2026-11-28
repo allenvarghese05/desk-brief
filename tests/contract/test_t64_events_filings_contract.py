@@ -857,7 +857,7 @@ def test_real_config_note() -> None:
     assert note.timeout_s == 30
     assert note.effort == "low"
     assert note.max_output_tokens == 8000
-    assert note.monthly_cap_usd == 5.0
+    assert note.monthly_cap_usd == 1.0
     assert (note.price_input_usd_per_mtok, note.price_output_usd_per_mtok) == (2.0, 10.0)
     for word in ("buy", "sell", "target", "will rise", "will fall", "recommend", "predict"):
         assert word in note.forbidden_words
