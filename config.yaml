@@ -610,7 +610,7 @@ brief:
     timeout_s: 30
     effort: low                       # adaptive thinking kept short
     max_output_tokens: 8000           # covers thinking + the ~200-token note; thinking must not starve the text
-    monthly_cap_usd: 5.0              # pending the owner's confirmation (P-024 open question)
+    monthly_cap_usd: 1.0              # owner, 2026-11-28: about 3x the expected spend (~$0.30 a month)
     price_input_usd_per_mtok: 2.0     # claude-sonnet-5-5 list price, for the spend estimate
     price_output_usd_per_mtok: 10.0
     # not used by the templated note (PR #102 round 4: the model writes no words); kept so a
