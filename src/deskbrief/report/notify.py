@@ -40,6 +40,7 @@ import duckdb
 from deskbrief.logging import get_logger, redact, redact_text
 from deskbrief.models import RunContext, Trigger
 from deskbrief.query import events_today
+from deskbrief.report.archived import previous_brief
 from deskbrief.report.excel import write_workbook
 from deskbrief.report.html import dashboard_url, render_html, render_text
 from deskbrief.report.model import BriefModel, Event, today_events
@@ -294,7 +295,11 @@ def report_steps(
     def build(ctx: RunContext) -> str | None:
         duck = connect(ctx.store, ctx.config)
         try:
-            model = BriefModel.from_store(duck, ctx.config, ctx.target_date, ctx.now_utc)
+            # PR #104 review: "new since" is since the brief readers last received
+            previous = previous_brief(ctx.store, ctx.target_date, ctx.now_utc)
+            model = BriefModel.from_store(
+                duck, ctx.config, ctx.target_date, ctx.now_utc, previous_brief=previous
+            )
             try:  # log-only: must never cost the report
                 get_logger(run_id=ctx.run_id).info(
                     "report.diagnostic", **report_diagnostic(ctx.store, duck, model)

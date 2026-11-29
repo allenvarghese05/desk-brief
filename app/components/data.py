@@ -41,11 +41,13 @@ from deskbrief.query import (
     BRIEF_CLOCK_ET,
     CompanyFilings,
     Lineage,
+    PreviousBrief,
     company_filings_from_frame,
     current_events,
     latest_check_run,
     series_all,
 )
+from deskbrief.report.archived import ARCHIVE_LOOKBACK_DAYS, newest_models, report_time_of
 from deskbrief.report.model import (
     BriefModel,
     Caveat,
@@ -62,7 +64,7 @@ from deskbrief.report.model import (
 )
 from deskbrief.report.note import note_of, stored_note
 from deskbrief.store import duck
-from deskbrief.store.backend import REPORTS_PREFIX, StorageError
+from deskbrief.store.backend import StorageError
 from deskbrief.store.datasets import current_clean_version
 from deskbrief.store.local import LocalBackend
 from deskbrief.store.r2 import R2Backend
@@ -383,7 +385,7 @@ def build_snapshot(
     check read): a run that starts later cannot colour the dot or the flags while the status line
     says "No checks yet".
     """
-    note, archived = _read_archive(config, env, now)
+    note, archived, previous = _read_archive(config, env, now)
     brief_time = brief_time_of(archived, now)
     with shared_connection(config, env) as conn:
         latest = latest_check_run(conn, now)
@@ -395,6 +397,7 @@ def build_snapshot(
             exclude_tiers=exclude_tiers,
             health_date=latest.target_date if latest is not None else et_date(now),
             brief_time=brief_time,
+            previous_brief=previous,
         )
         history = series_all(conn, SPARK_DAYS, now)
     model = replace(model, today=_today(config, env, now, model))
@@ -424,11 +427,6 @@ def brief_time_of(archived: datetime | None, now: datetime) -> datetime:
     return et_to_utc(et_date(now), f"{to_et(archived):%H:%M}")
 
 
-#: how many days back the dashboard looks for the latest archived brief (a long weekend plus a
-#: holiday); the pane heading names that brief, never a scheduled time that did not run
-ARCHIVE_LOOKBACK_DAYS = 5
-
-
 def _archived_brief_time(config: Config, env: Mapping[str, str], now: datetime) -> datetime | None:
     """The report time of the newest brief archived on or before ``now`` (its ``model.json``),
     searching today and up to ``ARCHIVE_LOOKBACK_DAYS`` days back. Never raises."""
@@ -437,35 +435,32 @@ def _archived_brief_time(config: Config, env: Mapping[str, str], now: datetime) 
 
 def _read_archive(
     config: Config, env: Mapping[str, str], now: datetime
-) -> tuple[Note, datetime | None]:
-    """Today's stored note and the report time of the newest brief archived on or before
-    ``now`` (today or up to ``ARCHIVE_LOOKBACK_DAYS`` days back), from one read of the archive
-    (PR #102 review round 3): one listing per month the window touches, and each day's newest
-    ``model.json`` read at most once, today's serving both. Never raises."""
+) -> tuple[Note, datetime | None, PreviousBrief | None]:
+    """Today's stored note, the report time of the newest brief archived on or before ``now``
+    (today or up to ``ARCHIVE_LOOKBACK_DAYS`` days back; the pane heading names it) and the
+    previous brief (PR #104 review): the newest brief archived for a day before today and
+    written by the page's brief (:func:`brief_time_of`), which "new since the previous brief"
+    is measured from, as in the email (``report.archived``). One read of the archive (PR #102
+    review round 3): one listing per month the window touches, each day's newest
+    ``model.json`` read at most once, newest day first, stopping once both are found. Never
+    raises."""
     today = et_date(now)
     note = Note(reason="no brief has been written today yet")
+    days = [today - timedelta(days=back) for back in range(ARCHIVE_LOOKBACK_DAYS + 1)]
     try:
         store = _store(config, env)
-        days = [today - timedelta(days=back) for back in range(ARCHIVE_LOOKBACK_DAYS + 1)]
-        newest: dict[date, tuple[int, str]] = {}
-        for month in dict.fromkeys(f"{d:%Y-%m}" for d in days):
-            prefix = f"{REPORTS_PREFIX}/date={month}"
-            for key in store.list(prefix):
-                m = re.match(r"-(\d\d)/v(\d+)/model\.json$", key[len(prefix) :])
-                if m is None:
-                    continue
-                day = date.fromisoformat(f"{month}-{m[1]}")
-                if day in days and (day not in newest or int(m[2]) > newest[day][0]):
-                    newest[day] = (int(m[2]), key)
+        newest = newest_models(store, days)
     except Exception as exc:  # the type only: a message may hold a path or an endpoint
         _log.warning("dashboard archived brief unreadable: %s", type(exc).__name__)
-        return Note(reason="the stored note could not be read"), None
+        return Note(reason="the stored note could not be read"), None, None
     archived: datetime | None = None
+    anchor: datetime | None = None
     for day in days:
         if day not in newest:
             continue
         try:
-            doc = json.loads(store.get_bytes(newest[day][1]))
+            doc = json.loads(store.get_bytes(newest[day]))
+            at = report_time_of(doc)
         except Exception as exc:  # the type only: a message may hold a path or an endpoint
             _log.warning("dashboard archived brief unreadable: %s", type(exc).__name__)
             if day == today:
@@ -473,14 +468,13 @@ def _read_archive(
             continue
         if day == today:
             note = note_of(doc) or note
-        written = doc.get("report_time") if isinstance(doc, dict) else None
-        if not isinstance(written, str):
+        if at is None or at > ensure_utc(now):
             continue
-        at = ensure_utc(datetime.fromisoformat(written))
-        if at <= ensure_utc(now):
-            archived = at
-            break
-    return note, archived
+        if anchor is None:
+            archived, anchor = at, brief_time_of(at, now)
+        if day < today and at <= anchor:
+            return note, archived, PreviousBrief(day, at)
+    return note, archived, None
 
 
 #: Today reads the events (and their fetch log) stored in the last this many days: every run
