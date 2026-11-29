@@ -49,12 +49,14 @@ def test_the_latest_brief_archived_for_an_earlier_date_is_the_previous_one(
 
 
 def test_a_brief_written_after_this_one_is_skipped(tmp_path: Path) -> None:
-    # a manual Thursday run made on Friday at 10:00 came after Friday's 06:15 brief
+    # a manual Thursday run made on Friday at 10:00 came after Friday's 06:15 brief; a brief for
+    # an earlier day counts only if written before Friday began (round-3 review), so a Friday
+    # re-run at 11:00 reproduces the original Friday brief's ranking
     store = LocalBackend(tmp_path / "data")
     _archive(store, WED, 1, "2026-11-25T11:15:00+00:00")
     _archive(store, THU, 1, "2026-11-27T15:00:00+00:00")
     assert previous_brief(store, FRI, et(FRI, "06:15")) == PreviousBrief(WED, et(WED, "06:15"))
-    assert previous_brief(store, FRI, et(FRI, "11:00")) == PreviousBrief(THU, et(FRI, "10:00"))
+    assert previous_brief(store, FRI, et(FRI, "11:00")) == PreviousBrief(WED, et(WED, "06:15"))
 
 
 def test_only_the_lookback_window_is_read(tmp_path: Path) -> None:
@@ -140,7 +142,7 @@ def test_a_late_rerun_of_an_earlier_day_never_hides_that_days_brief(tmp_path: Pa
     _archive(store, THU, 1, "2026-11-26T11:15:00+00:00")
     _archive(store, THU, 2, "2026-11-27T15:00:00+00:00")
     assert previous_brief(store, FRI, et(FRI, "06:15")) == PreviousBrief(THU, et(THU, "06:15"))
-    assert previous_brief(store, FRI, et(FRI, "11:00")) == PreviousBrief(THU, et(FRI, "10:00"))
+    assert previous_brief(store, FRI, et(FRI, "11:00")) == PreviousBrief(THU, et(THU, "06:15"))
 
 
 def test_after_a_late_rerun_the_email_and_the_dashboard_agree(tmp_path: Path) -> None:
@@ -164,6 +166,34 @@ def test_after_a_late_rerun_the_email_and_the_dashboard_agree(tmp_path: Path) ->
     snap = data.build_snapshot(config, {}, et(FRI, "12:00"))
     assert snap.brief_time == at
     assert snap.model.previous_brief == email.previous_brief
+    # a Friday re-run after the late Thursday re-run reproduces the original Friday ranking
+    late = et(FRI, "11:00")
+    rerun = BriefModel.from_store(
+        w.connect(), w.config, FRI, late, previous_brief=previous_brief(store, FRI, late)
+    )
+    assert rerun.previous_brief == et(THU, "06:15")
+    assert "since the Thu 06:15 brief" in render_html(rerun)
+
+
+def test_the_dashboard_heading_never_names_an_older_brief_past_an_unreadable_one(
+    tmp_path: Path,
+) -> None:
+    # round-3 review nit: the most recent day decides for the heading too. Saturday's page with
+    # Friday's brief unreadable names no brief (not Thursday's), and falls back to the schedule
+    from app.components import data
+
+    store = LocalBackend(tmp_path / "data")
+    config = World(tmp_path).config
+    config = config.model_copy(
+        update={"storage": config.storage.model_copy(update={"local_root": str(store.root)})}
+    )
+    sat = date(2026, 11, 28)
+    _archive(store, THU, 1, "2026-11-26T11:20:00+00:00")
+    store.put_bytes(report_key(FRI, 1, "model.json"), b"{not json")
+    snap = data.build_snapshot(config, {}, et(sat, "12:00"))
+    assert snap.archived is None
+    assert snap.brief_time == et(sat, "06:15")
+    assert snap.model.previous_brief == et(FRI, "06:15")
 
 
 def test_the_dashboard_falls_back_when_the_latest_brief_is_unreadable(tmp_path: Path) -> None:
