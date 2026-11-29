@@ -8,10 +8,12 @@ session's brief. The morning job and the dashboard both read it here.
 Briefs are archived at ``reports/date=YYYY-MM-DD/v{n}/model.json`` (``notify.archive_report``).
 The most recent day with an archived brief decides (review round 2): its newest version written
 by the cut is the previous brief, and a day whose versions were all written after the cut has no
-brief yet. If that day's brief cannot be read (a failed read, malformed JSON, no report time) or
-the archive cannot be listed, there is no previous brief here and the caller uses the scheduled
-one (``query.previous_brief_of``): an older brief is never used instead, since everything since
-it would be ranked again.
+brief yet. The cut is the start of the report's own ET date, or the report's time if earlier
+(review round 3), so a re-run of a day reproduces that day's original ranking. If that day's
+brief cannot be read (a failed read, malformed JSON, no report time; any version it reads,
+even one written after the cut) or the archive cannot be listed, there is no previous brief
+here and the caller uses the scheduled one (``query.previous_brief_of``): an older brief is
+never used instead, since everything since it would be ranked again.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from datetime import date, datetime, timedelta
 from deskbrief.logging import get_logger
 from deskbrief.query import PreviousBrief
 from deskbrief.store.backend import REPORTS_PREFIX, StorageBackend
-from deskbrief.timeutil import ensure_utc
+from deskbrief.timeutil import ensure_utc, et_to_utc
 
 #: how many days back the previous brief is looked for: a long weekend plus a holiday. Past
 #: that, the scheduled previous brief is used.
@@ -92,13 +94,16 @@ def previous_from(
     lookback_days: int = ARCHIVE_LOOKBACK_DAYS,
 ) -> PreviousBrief | None:
     """The previous brief from an archive listing (:func:`list_models`): the most recent day
-    before ``report_date`` (up to ``lookback_days`` back) with a brief written by ``before``.
-    Raises when that day's brief cannot be read; never walks past it to an older day."""
+    before ``report_date`` (up to ``lookback_days`` back) with a brief written before
+    ``report_date`` began in ET and by ``before`` (round-3 review: a re-run of any day then
+    reproduces that day's original ranking, whatever was re-run since). Raises when that day's
+    brief cannot be read; never walks past it to an older day."""
+    cut = min(ensure_utc(before), et_to_utc(report_date, "00:00") - timedelta(microseconds=1))
     for back in range(1, lookback_days + 1):
         day = report_date - timedelta(days=back)
         if day not in listed:
             continue
-        at = brief_of_day(read, listed[day], before)
+        at = brief_of_day(read, listed[day], cut)
         if at is not None:
             return PreviousBrief(day, at)
     return None

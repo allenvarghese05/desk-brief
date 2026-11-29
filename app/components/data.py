@@ -445,10 +445,11 @@ def _read_archive(
     (today or up to ``ARCHIVE_LOOKBACK_DAYS`` days back; the pane heading names it) and the
     previous brief (PR #104 review), read as the email reads it (``report.archived``): the most
     recent day before today with a brief written by the page's brief (:func:`brief_time_of`)
-    decides, its newest version written by then; None when that brief cannot be read, so the
-    model uses the scheduled previous brief, never an older one. One listing per month the
-    window touches, each ``model.json`` read at most once (PR #102 review round 3). Never
-    raises."""
+    and before today began decides, its newest version written by then; None when that brief
+    cannot be read, so the model uses the scheduled previous brief, never an older one. The
+    heading follows the same rule: an unreadable most recent brief names none. One listing per
+    month the window touches, each ``model.json`` read at most once (PR #102 review round 3).
+    Never raises."""
     today = et_date(now)
     note = Note(reason="no brief has been written today yet")
     days = [today - timedelta(days=back) for back in range(ARCHIVE_LOOKBACK_DAYS + 1)]
@@ -466,14 +467,14 @@ def _read_archive(
             _log.warning("dashboard archived brief unreadable: %s", type(exc).__name__)
             note = Note(reason="the stored note could not be read")
     archived: datetime | None = None
-    for day in days:  # the heading: the newest brief that can be read
+    for day in days:  # the heading: the most recent day with a brief decides, as for previous
         if day not in listed:
             continue
         try:
             archived = brief_of_day(read, listed[day], now)
         except Exception as exc:  # the type only, as above
             _log.warning("dashboard archived brief unreadable: %s", type(exc).__name__)
-            continue
+            break  # never an older brief past an unreadable one
         if archived is not None:
             break
     try:
