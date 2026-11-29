@@ -473,10 +473,10 @@ def test_turned_off_in_config(model: BriefModel, world: World) -> None:
 
 def test_the_spend_cap_stops_the_call(model: BriefModel, world: World) -> None:
     fake = Fake(ES_MOVE)
-    n = _write(model, world, fake, spent_usd=4.95)  # the worst case would pass 5 USD
-    assert n.reason == "the monthly spend cap of $5.00 is reached"
+    n = _write(model, world, fake, spent_usd=0.95)  # the worst case would pass the 1 USD cap
+    assert n.reason == "the monthly spend cap of $1.00 is reached"
     assert fake.calls == []
-    assert _write(model, world, Fake(ES_MOVE), spent_usd=1.0).reason is None
+    assert _write(model, world, Fake(ES_MOVE), spent_usd=0.5).reason is None
 
 
 def test_an_api_error_names_only_its_type(model: BriefModel, world: World) -> None:
