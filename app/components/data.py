@@ -20,7 +20,6 @@ way out as a second guard.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import re
@@ -47,7 +46,13 @@ from deskbrief.query import (
     latest_check_run,
     series_all,
 )
-from deskbrief.report.archived import ARCHIVE_LOOKBACK_DAYS, newest_models, report_time_of
+from deskbrief.report.archived import (
+    ARCHIVE_LOOKBACK_DAYS,
+    brief_of_day,
+    json_reader,
+    list_models,
+    previous_from,
+)
 from deskbrief.report.model import (
     BriefModel,
     Caveat,
@@ -68,7 +73,7 @@ from deskbrief.store.backend import StorageError
 from deskbrief.store.datasets import current_clean_version
 from deskbrief.store.local import LocalBackend
 from deskbrief.store.r2 import R2Backend
-from deskbrief.timeutil import ensure_utc, et_date, et_to_utc, to_et, utc_now
+from deskbrief.timeutil import et_date, et_to_utc, to_et, utc_now
 
 _log = logging.getLogger(__name__)
 
@@ -438,43 +443,45 @@ def _read_archive(
 ) -> tuple[Note, datetime | None, PreviousBrief | None]:
     """Today's stored note, the report time of the newest brief archived on or before ``now``
     (today or up to ``ARCHIVE_LOOKBACK_DAYS`` days back; the pane heading names it) and the
-    previous brief (PR #104 review): the newest brief archived for a day before today and
-    written by the page's brief (:func:`brief_time_of`), which "new since the previous brief"
-    is measured from, as in the email (``report.archived``). One read of the archive (PR #102
-    review round 3): one listing per month the window touches, each day's newest
-    ``model.json`` read at most once, newest day first, stopping once both are found. Never
+    previous brief (PR #104 review), read as the email reads it (``report.archived``): the most
+    recent day before today with a brief written by the page's brief (:func:`brief_time_of`)
+    decides, its newest version written by then; None when that brief cannot be read, so the
+    model uses the scheduled previous brief, never an older one. One listing per month the
+    window touches, each ``model.json`` read at most once (PR #102 review round 3). Never
     raises."""
     today = et_date(now)
     note = Note(reason="no brief has been written today yet")
     days = [today - timedelta(days=back) for back in range(ARCHIVE_LOOKBACK_DAYS + 1)]
     try:
         store = _store(config, env)
-        newest = newest_models(store, days)
+        listed = list_models(store, days)
     except Exception as exc:  # the type only: a message may hold a path or an endpoint
         _log.warning("dashboard archived brief unreadable: %s", type(exc).__name__)
         return Note(reason="the stored note could not be read"), None, None
-    archived: datetime | None = None
-    anchor: datetime | None = None
-    for day in days:
-        if day not in newest:
-            continue
+    read = json_reader(store)
+    if today in listed:
         try:
-            doc = json.loads(store.get_bytes(newest[day]))
-            at = report_time_of(doc)
+            note = note_of(read(listed[today][0])) or note
         except Exception as exc:  # the type only: a message may hold a path or an endpoint
             _log.warning("dashboard archived brief unreadable: %s", type(exc).__name__)
-            if day == today:
-                note = Note(reason="the stored note could not be read")
+            note = Note(reason="the stored note could not be read")
+    archived: datetime | None = None
+    for day in days:  # the heading: the newest brief that can be read
+        if day not in listed:
             continue
-        if day == today:
-            note = note_of(doc) or note
-        if at is None or at > ensure_utc(now):
+        try:
+            archived = brief_of_day(read, listed[day], now)
+        except Exception as exc:  # the type only, as above
+            _log.warning("dashboard archived brief unreadable: %s", type(exc).__name__)
             continue
-        if anchor is None:
-            archived, anchor = at, brief_time_of(at, now)
-        if day < today and at <= anchor:
-            return note, archived, PreviousBrief(day, at)
-    return note, archived, None
+        if archived is not None:
+            break
+    try:
+        previous = previous_from(read, listed, today, brief_time_of(archived, now))
+    except Exception as exc:  # the type only, as above
+        _log.warning("dashboard archived brief unreadable: %s", type(exc).__name__)
+        previous = None
+    return note, archived, previous
 
 
 #: Today reads the events (and their fetch log) stored in the last this many days: every run
