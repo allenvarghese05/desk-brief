@@ -1344,7 +1344,7 @@ Order:
 - **T70** after T69. Both may edit `config.yaml` instrument entries, so the second to merge rebases.
 - **T71** is a probe, run in the week after the 6 Dec 2026 launch. Its code waits for the planner's follow-up ruling and the owner's H12.
 - **T72** waits for H11 and H13, and goes after T69 and T70 in the `config.yaml` instrument entries: it rebases on whichever of them merged last.
-- **T73** (`contract:`) can start any time. **T74** waits for T73 and T68. Both come from P-027. T74's `config.yaml` edit is the Yahoo dataset entry only; it rebases on T70 or T72 if either merges first.
+- **T73** (`contract:`) can start any time. **T74** waits for T73 and T68. Both come from P-027. T74 does not edit `config.yaml`. Yahoo takes the futures symbols from the existing `history` feeds of `kind: future` instruments, and a `datasets:` entry would need an instrument feed (`config.py` `_cross_references`).
 
 The Phase 4C to 4E rules still apply: provenance, the synthetic store for screenshots, no `title` attributes, hosted mode never shows tier 1, the flat-CSS checker on every CSS source, tests outside Owns, and no regressions.
 
@@ -1457,8 +1457,8 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
 
 #### T73 — Contract: record the futures contract behind each continuous series (P-027)
 - **Depends:** none · **Owns:**
-  - `src/deskbrief/schemas.py`: one new table, `futures_contracts`, and its natural key;
-  - `src/deskbrief/store/backend.py`: its `TABLE_LAYER` entry beside `events` and `filings`, and its row in the partition-date table of the module docstring;
+  - `src/deskbrief/schemas.py`: one new table, `futures_contracts`, and its natural key; the module docstring's count of non-observation tables goes from two to three;
+  - `src/deskbrief/store/backend.py`: its `TABLE_LAYER` entry, `DERIVED_PREFIX` like `events` and `filings` (a rebuild writes a new `clean/` version of observations only, so a `CLEAN_PREFIX` table would lose its code history at every rebuild; the docstring says so), and its row in the partition-date table of the module docstring;
   - `src/deskbrief/store/datasets.py`: its `PARTITION_RULES` entry (the ET date of `ingested_at`, like `events` and `filings`);
   - `src/deskbrief/store/duck.py`: a `futures_contracts` view in `TABLE_VIEWS`, so `query.py` can read it point-in-time;
   - the design spec's contract section (§6 layout, §7.2 tables, §7.3 views);
@@ -1484,10 +1484,10 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
 
 #### T74 — Mark a change across a futures roll as unranked
 - **Depends:** T73 and T68 merged · **Owns:**
-  - `src/deskbrief/sources/yahoo.py`: a `futures_contract` dataset for `kind: future` instruments, with `table_for` and `parse_table`;
+  - `src/deskbrief/sources/yahoo.py`: a `futures_contract` dataset added to `_JOB_DATASETS` for `MORNING` and `EOD` only. `plan` takes its symbols from the Yahoo `history` feeds of `kind: future` instruments, not from a `futures_contract` feed. `parse` returns an empty observations frame for it, as `sources/tables.py` requires of a table source, so a rebuild never quarantines its raw files. Add `table_for` and `parse_table`;
   - `src/deskbrief/sources/tables.py`: `TableName` gains `futures_contracts`;
-  - `src/deskbrief/pipeline/clean.py`: an append-only table path beside `SCOPED_TABLES` (a `NATURAL_KEYS` entry, buffered and flushed by `PARTITION_RULES`, no replace scope), plus `pipeline/runner.py` only if routing needs it;
-  - `config.yaml`: the new Yahoo dataset entry only;
+  - `src/deskbrief/pipeline/clean.py`: an append-only table path beside `SCOPED_TABLES` (a `NATURAL_KEYS` entry, buffered and flushed by `PARTITION_RULES`, no replace scope);
+  - `src/deskbrief/pipeline/runner.py`: the new table joins `_FIRST_FLUSH` (a lost partition degrades the run, like `events`), and the catch-up manifest note that today says "events/filings not fetched" names it too;
   - `src/deskbrief/query.py`: the roll reason on a change only. It reads `futures_contracts` through the `duck` connection (the view T73 adds); the signature of `overnight_changes` and its callers do not change;
   - `docs/sources/yahoo.md`;
   - tests: `tests/unit/sources/test_yahoo*.py`, `tests/unit/pipeline/*` for the new path, a new `tests/unit/test_query_t74.py` and a new `tests/unit/report/test_pairs_t74.py`.
@@ -1495,7 +1495,7 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
   - **Probe first.** Print codes, statuses and counts only, never prices. Confirm:
     - which Yahoo field names the dated contract behind a continuous symbol (for example `underlyingSymbol`);
     - what one extra call per future costs against the Yahoo rate limit;
-    - whether Yahoo has already switched the code when the eod run (17:00 to 18:00 ET) fetches it on a roll day. If it has, the doc says which bar an eod code applies to.
+    - whether Yahoo has already switched the code when the eod run (17:00 to 18:00 ET) fetches it on a roll day. If it has, a code whose `ingested_at` is after that ET date's XNYS close (the eod job's row) applies from the next XNYS session, not to that date's own bar; the rule below and a test say so. If the probe cannot tell, stop and ask the planner before coding the rule.
   - **Record the code.** On the morning and eod jobs only (not intraday, backfill, history or rebuild), Yahoo plans one `futures_contract` request whose `table_for` returns `futures_contracts`. That gives one row per future per run. The raw response keeps the field too.
   - **Mark rolls.**
     - **The contract in force.** For a stored value (a daily bar, or a quote), it is the latest non-null `contract` for that instrument that meets three conditions:
@@ -1515,9 +1515,10 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
     - an unknown or null code on either side is unchanged;
     - a code recorded after `report_time` is ignored;
     - a non-future is unchanged;
-    - a rebuild or history run plans no `futures_contract` request.
+    - a rebuild or history run plans no `futures_contract` request, and a catch-up run records no code;
+    - an eod code that has already switched does not give that day's bar the new contract (only if the probe found the switch at eod).
   - No real provider values in fixtures or the PR.
-- Changelog: card created from P-027 (T69's roll finding, 2026-11-30). PR #108 review: write path, read path and the point-in-time rule made buildable.
+- Changelog: card created from P-027 (T69's roll finding, 2026-11-30). PR #108 review: write path, read path and the point-in-time rule made buildable; round 2: no `config.yaml` edit, `runner.py` flush, the eod-switch rule.
 
 ### Phase 5 — Stretch (only after DoD)
 
