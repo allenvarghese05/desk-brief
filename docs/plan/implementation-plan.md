@@ -101,6 +101,10 @@ Cut order if behind: T41 → T40 → T33 → dashboard pages 5–6. Never cut: T
 | H7 | Streamlit Community Cloud: deploy `app/Home.py` as private app, add viewer emails, paste `dashboard-reader` secrets | T34 |
 | H8 | Send dashboard + report to feedback users; capture feedback verbatim for README | Sat 21 |
 | H9 | Verify provider display terms (Alpaca, Twelve Data, Yahoo) before hosted mode shows any T1/T2 market data; record outcome in `docs/terms.md` | T34 |
+| H10 | Add the `ANTHROPIC_API_KEY` repo secret (`gh secret set`, never pasted in chat) and the same key in your local `.env`; set a workspace spend limit in the Anthropic console | T66 going live |
+| H11 | Add the `DESKBRIEF_SEC_USER_AGENT` secret; run `scripts/probes/probe_t65_edgar.py` and `scripts/probes/probe_t65_fiscaldata.py`; on a pass, the planner opens the one-line PRs that set `enabled: true` | T65 going live, T72 |
+| H12 | Decide whether to buy Alpaca's overnight (Blue Ocean) data subscription, after T71's probe reports what the free feeds carry | T71 follow-up |
+| H13 | Choose the single stocks for `filings.companies` and the watchlist (P-026: the repo never says why a name is listed) | T72 |
 
 ---
 
@@ -1330,6 +1334,113 @@ Owner decisions the cards wait for (P-024 open questions): an earnings-date sour
   - The flat-CSS checker passes. No `title` attributes.
   - Screenshots at 1500 and 390 px.
 - Changelog: card created from P-024.
+
+### Phase 4F — Walkthrough fixes, desk volatility, 23/5 trading and the owner's names (ruling P-026, 2026-11-29)
+
+The owner walked the live dashboard locally on 2026-11-29 (the Sunday after Thanksgiving) and approved planning what it found, plus three additions for the target client. The client trades macro across assets, picks single stocks, and uses index and gold options heavily. P-026 records why. No real figure from that walkthrough appears in these cards. Implementers confirm causes on the stored data by asking the owner to run `deskbrief diagnose changes --no-values` or the dashboard, since agents cannot read the production store.
+
+Order:
+- **T68** and **T69** side by side. T68 is dashboard and report text only, and T69 is checks and sources only.
+- **T70** after T69. Both may edit `config.yaml` instrument entries, so the second to merge rebases.
+- **T71** is a probe, run in the week after the 6 Dec 2026 launch. Its code waits for the planner's follow-up ruling and the owner's H12.
+- **T72** waits for H11 and H13.
+
+The Phase 4C to 4E rules still apply: provenance, the synthetic store for screenshots, no `title` attributes, hosted mode never shows tier 1, the flat-CSS checker on every CSS source, tests outside Owns, and no regressions.
+
+#### T68 — One σ per change, one check count
+- **Depends:** T67 merged · **Owns:**
+  - `app/components/panels.py` (`chart_header` and the strip and watchlist σ cells);
+  - `app/components/tearsheet.py` (the Risk and range "Latest move");
+  - `src/deskbrief/report/model.py` (the "n/m checks pass" summary only);
+  - `app/pages/4_Data_health.py` (the headline tiles only);
+  - `tests/unit/app/*` and `tests/unit/report/*` for these.
+- Deliverables:
+  - **Every σ sits next to the change it measures and names its window.**
+    - The walkthrough found the hero pill printing "1D · Fri vs Wed close" with a σ from T61's new-since-brief score, which measures a different change.
+    - It found a positive change beside a negative σ, and a pill σ that differs from the Risk panel's "Latest move" for the same market.
+    - Fix: the pill's σ is the σ of the change it prints. The new-since-brief score, where it is shown (watchlist, strip ranking), is labelled "since the … brief". The Risk panel's σ names its window ("last daily close").
+  - **One definition of the check count.** Home's header ("n/m checks pass (x fail, y warn)") and Data health's Failing, Warnings and Passing tiles count the same thing, the results of the latest run, through one function, and they agree.
+- Acceptance:
+  - A test shows that, for one market and one window, every σ on the page has the same value, and its sign matches the change's sign.
+  - A test shows the since-brief σ is always labelled with the brief it is measured from.
+  - A test shows Home's count and Data health's tiles agree on a synthetic run with fails, warns and passes.
+  - Screenshots at 1500 and 390 px on the synthetic store.
+- Changelog: card created from P-026 (owner walkthrough, 2026-11-29).
+
+#### T69 — Half days, holiday futures bars and contract rolls
+- **Depends:** T67 merged · **Owns:**
+  - `src/deskbrief/checks/completeness.py`;
+  - `src/deskbrief/sources/yahoo.py` (futures `history` only);
+  - `src/deskbrief/query.py` (a roll caveat on a change only);
+  - `config.yaml` (futures instrument entries only, if roll metadata is needed);
+  - `docs/sources/yahoo.md`;
+  - `tests/unit/checks/*`, `tests/unit/sources/test_yahoo*.py` and `tests/unit/test_query*.py` for these.
+- Deliverables:
+  - **Half-day completeness.** On Fri 27 Nov 2026 (an early close) two Alpaca minute feeds failed completeness and one warned.
+    - `_early` in `completeness.py` treats only `SIFMA_US` schedules as early closes. Find out whether the expected bar count used the short session, and whether thin IEX trading left minutes empty.
+    - Fix the cause. If it is thin trading, an early-close day warns rather than fails, as `SIFMA_US` already does.
+  - **Futures daily bars across a holiday.** After Thanksgiving the stored Yahoo daily history for equity futures ended at the Wednesday close, while the quote and single stocks' history reached Friday. Find out why the Friday half-day bar is missing and store it, or have the chart's footer say why the series stops.
+  - **Contract rolls.** Over the same days Brent's move and WTI's differed by more than their related-pair limit, which looks like Yahoo's continuous `BZ=F` rolling to the next contract.
+    - Confirm the cause on the stored data.
+    - If it is a roll, a change across a roll carries a "roll" caveat (like "check"). It is not ranked, and it is not used in a related-pair check.
+    - `docs/sources/yahoo.md` records how a roll is detected (a contract field Yahoo returns, or an expiry calendar kept in config) and its limits.
+- Acceptance:
+  - Tests on invented fixtures:
+    - an early-close day with a short, thin session warns and does not fail;
+    - a full day below the limit still fails;
+    - a futures history spanning a holiday half day keeps that bar;
+    - a change spanning a roll is marked, unranked and left out of related pairs;
+    - an ordinary day is unchanged.
+  - No real provider values in fixtures or the PR.
+- Changelog: card created from P-026 (owner walkthrough, 2026-11-29).
+
+#### T70 — Volatility on the assets the desk holds
+- **Depends:** T69 merged (shared `config.yaml` instrument entries) · **Owns:**
+  - `src/deskbrief/sources/cboe.py` (`SYMBOL_SPECS` only) and `docs/sources/cboe.md`;
+  - `config.yaml` (new Cboe instrument entries and their groups);
+  - `app/components/macro.py` (one new panel) and its tests.
+- Deliverables:
+  - **Probe first.** Record in `docs/sources/cboe.md` whether Cboe's daily-prices CSV serves `OVX` (oil ETF implied vol) and `VVIX` (vol of VIX): status, columns, first and last date. If an agent cannot reach Cboe, the owner runs the probe. A symbol that fails the probe is left out.
+  - **Store** the symbols that pass, as tier-3 official closes like GVZ and SKEW (T47), with Yahoo tier-2 quotes where Yahoo carries them.
+  - **One panel on Macro, "Volatility on the assets".** It shows:
+    - VIX beside the S&P, GVZ beside gold, OVX beside oil;
+    - VVIX and SKEW.
+
+    Each row shows its level, the change against about 1 week and 1 month, and where today's level sits in its 1-year range (a percentile), with source and as-of like any other figure. Each implied vol sits next to the 20-day realised vol of its underlying, where both exist.
+  - GVZ and SKEW are already stored (T47). This card shows them; it does not fetch them again.
+- Acceptance:
+  - Adapter tests on recorded fixtures for any new symbol, using invented values.
+  - Panel tests: a missing symbol shows "no data", never zero; percentiles use only stored closes; hosted mode shows only the tiers it allows.
+  - The flat-CSS checker passes. Screenshots at 1500 and 390 px on the synthetic store.
+- Changelog: card created from P-026.
+
+#### T71 — 23/5 trading: probe the overnight session (probe only)
+- **Depends:** the 6 Dec 2026 launch of overnight trading on Nasdaq, NYSE Arca, Cboe EDGX, MEMX and 24X (SIPs and FINRA reporting from the same date) · **Owns:**
+  - `scripts/probes/probe_t71_overnight.py` (new);
+  - a "23/5 trading" section in `docs/sources/alpaca.md`.
+- Deliverables:
+  - The owner runs the probe on a weekday in the week after launch (it needs Alpaca keys). It records, without storing or printing any price:
+    - whether Alpaca's `sip` and `iex` feeds return bars or quotes stamped between 20:00 and 04:00 ET;
+    - what the `overnight` and `boats` feeds return without the paid subscription (an error, or data);
+    - how a trade's date is stamped across midnight.
+  - The section states, from the probe and from public venue rules, the session hours (overnight 21:00 to 04:00, pre-market 04:00 to 09:30, core, late 16:00 to 20:00, pause 20:00 to 21:00 ET, Sunday to Thursday nights). It also states the trade-date rule and that no overnight session runs before a full market holiday.
+  - **No pipeline code.** The planner writes the follow-up ruling and cards from this report. A model change is a separate `contract:` card. The owner decides H12.
+- Acceptance:
+  - The probe prints statuses, counts and timestamps only, never prices, and runs with keys from the environment only.
+  - The doc names every claim's source.
+- Changelog: card created from P-026.
+
+#### T72 — The owner's names
+- **Depends:** H11 (EDGAR on) and H13 (the owner's list) · **Owns:**
+  - `config.yaml` (a new `filings:` section with `companies`, instrument entries for the chosen stocks with their Alpaca and Yahoo feeds, and a watchlist group for them).
+- Deliverables:
+  - The chosen stocks get prices, the Company section (T67) and filings (T65), in a watchlist group whose label the owner chooses.
+  - Per P-026 the repo never states why a name is listed, or for whom.
+- Acceptance:
+  - `python -m deskbrief.config` validates.
+  - The contract tests pass.
+  - The synthetic store shows the group and a Company section for one invented stock ("Example Corp (EXMP)").
+- Changelog: card created from P-026.
 
 ### Phase 5 — Stretch (only after DoD)
 
