@@ -116,11 +116,50 @@ so a NYSE holiday does not excuse an empty answer for `ES=F` or `^TNX`. A weeken
 - Everything else (futures, indices, yields): no exchange calendar is modelled. Saturday and
   Sunday bars are dropped (e.g. the `ES=F` Sunday-evening session bar), and so is any bar dated
   today or later in the exchange's own timezone (taken from the history index, ET if unknown),
-  **even after that session has ended** (known limit: without a calendar the bar is emitted from
-  the next day's run; the test `test_non_xnys_bar_dated_today_is_dropped_even_after_its_session_ends`
-  pins it),
-  because that session may still be running. Holidays on other exchanges are not filtered; Yahoo
-  normally returns no bar for them.
+  because that session may still be running. For indices and yields this holds **even after
+  that session has ended** (known limit: without a calendar the bar is emitted from the next
+  day's run; the test `test_non_xnys_bar_dated_today_is_dropped_even_after_its_session_ends`
+  pins it). Holidays on other exchanges are not filtered; Yahoo normally returns no bar for them.
+- Futures (`kind: future`: `ES=F`, `CL=F`, `BZ=F`, `GC=F`; T69, P-026) are the exception to the
+  today rule. A bar dated today counts as final from CME Globex's daily halt at 17:00 ET to its
+  reopen at 18:00 ET, and on a Friday for the rest of the weekend (Globex reopens Sunday 18:00
+  ET) (`_future_settled_today`). The eod run fires at 22:30 UTC: 17:30 ET in winter, inside the
+  halt, so it stores that day's bar. In summer (18:30 EDT) it stores it only on a Friday, and the
+  next morning run stores the other days' bars, as before.
+  - Why: after Thanksgiving 2026 the stored futures history ended at Wednesday's close, while
+    the quotes and the ETF and stock history reached the Friday half day. The Friday bar was
+    dropped as "today" by Friday's eod run, and no history run follows until Monday's morning
+    run, so the bar was missing all weekend. Thanksgiving Thursday itself has no Yahoo futures
+    bar (live probe 2026-11-30: `ES=F`, `CL=F` and `BZ=F` list 25 Nov, then 27 Nov), so Wednesday
+    was the newest stored bar.
+  - Why not later than 18:00 ET: Yahoo dates an evening session's bar by its calendar day (the
+    transient Sunday-evening `ES=F` bar seen in the 2026-11-15 probe), so after the reopen
+    today's bar may already hold the next session's trades.
+  - Limits: CME holiday hours are not modelled. On a half day the equity futures halt at 13:15 ET,
+    but the bar is judged final only from 17:00 ET. A Mon-Thu half day's bar is stored by the
+    eod run only in winter, and otherwise by the next morning run.
+
+## Continuous futures roll without a marker (limit, T69)
+
+`ES=F`, `CL=F`, `BZ=F` and `GC=F` are Yahoo's continuous front-month series. Yahoo stitches
+them from one contract to the next with no back-adjustment and no roll marker: past bars keep
+the old contract's prices, and nothing in the quote or the daily bars that Desk Brief stores
+says which contract a value belongs to. A move measured across a roll is therefore partly a
+contract switch (the calendar spread), not a market move, and Desk Brief cannot flag it yet.
+
+- **Live probe (2026-11-30, yfinance 1.8.0):** compared each date's `BZ=F` and `CL=F` daily
+  close with the closes of named contracts, and printed only contract codes and matches.
+  - `BZ=F` matched one contract on every date through Fri 27 Nov and the next one from Mon
+    30 Nov.
+  - `CL=F` switched between Fri 20 and Mon 23 Nov.
+  - The past bars were not rewritten after the switch.
+- **Why stored values cannot detect it:** the FRED spot series lag about 8 business days, and
+  `ES_F` and `GOLD_F` have no official series. A roll gap is also about the size of an ordinary
+  overnight move.
+- **Follow-up (planner, 2026-11-30):** a `contract:` card to store Yahoo's `underlyingSymbol`
+  (the contract code) with the futures rows, then a card that sets
+  `ChangeRow.unranked_reason = "contract roll"` when a change's value and baseline come from
+  different contracts.
 
 ## Scope: daily bars only, volume only in raw
 
