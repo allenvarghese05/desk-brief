@@ -55,6 +55,18 @@ Overnight change (P-009)
   On XNYS sessions nothing changes, including "no move yet" before the morning run. Scheduled
   morning runs only happen on XNYS sessions (``pipeline/jobs.py``), so the scheduled email is
   unchanged; a manual ``--date`` run for a day that is not a session does use this rule.
+* a **future** that traded on an XNYS holiday is measured from its own holiday close only when
+  the previous brief covered the holiday (it ran on the holiday or later, which on schedule
+  means only the weekend after it, since no brief runs on a holiday): then, when a daily close
+  of the same series as its baseline close, dated on an XNYS-holiday weekday after the baseline
+  session and before the value's day, is stored (CME's Thanksgiving session), the baseline is
+  that close, basis ``"<weekday> close"`` (``"Thu close"`` on the Saturday after Thanksgiving,
+  or on the Friday after an archived Thanksgiving brief). A holiday bar of another source, or a
+  weekend bar, is never used. Otherwise the rules above apply, so the session after a holiday
+  nobody received a brief for shows the holiday move inside its own, from the last close the
+  previous brief showed. Known gap: Yahoo keeps a daily bar only once it is final, so a holiday
+  close may not be stored yet by the next 06:15 run; the future is then measured from the
+  baseline session's close, as with no holiday brief.
 * yields: change in **bp** versus the **previous official value**.
   A tick compared with an official baseline carries a note saying so (different sources).
 * reference rates (``field = rate``, e.g. the ECB fix) and macro series: change versus the
@@ -87,11 +99,15 @@ Own-market bases and ranking (P-024, T61)
   had to walk back past a missing 17:00 close, a yield quote whose own close is older than the
   previous SIFMA session.
 * ``ChangeRow.rankable`` is True only for an ``ok`` change whose baseline is like-for-like and
-  whose value is new since the previous scheduled brief (the previous XNYS session at the
-  report's ET clock time). "New" compares with the value that brief showed, point-in-time on
-  ``ingested_at``: a print first stored after it is new even if dated earlier (FRED's day-late
-  series), once; it must belong to a later trading day, or the same day at a later instant.
-  ``unranked_reason`` says why not. The brief scores sigma only for rankable changes.
+  whose value is new since the previous brief: the brief that actually ran, which is the latest
+  brief archived before this report (PR #104 review), or, with none archived, the previous XNYS
+  session at the report's ET clock time (:func:`previous_brief_of`). No scheduled brief runs on
+  an XNYS holiday, so the session after one ranks the holiday's values once, for the readers
+  who never saw them; a holiday brief that a manual run archived is followed instead, and its
+  movers are not ranked again. "New" compares with the value that brief showed, point-in-time
+  on ``ingested_at``: a print first stored after it is new even if dated earlier (FRED's
+  day-late series), once; it must belong to a later trading day, or the same day at a later
+  instant. ``unranked_reason`` says why not. The brief scores sigma only for rankable changes.
 """
 
 from __future__ import annotations
@@ -260,8 +276,8 @@ class ChangeRow:
     """``last`` against its baseline. ``change`` is None unless ``status == "ok"``.
 
     ``rankable`` (P-024): the change may be scored and ranked (like-for-like baseline, value new
-    since the previous scheduled brief). Otherwise ``unranked_reason`` says why, for an ``ok``
-    change; it is None for a change that has no number.
+    since the previous brief that ran, :func:`previous_brief_of`). Otherwise ``unranked_reason``
+    says why, for an ``ok`` change; it is None for a change that has no number.
     """
 
     last: ValueRow
@@ -501,6 +517,7 @@ def overnight_changes(
     *,
     exclude_tiers: Collection[int] = (),
     brief_time: datetime | None = None,
+    previous_brief: PreviousBrief | None = None,
 ) -> tuple[ChangeRow, ...]:
     """One :class:`ChangeRow` per instrument that has a value, ordered by ``instrument_id``.
 
@@ -513,6 +530,9 @@ def overnight_changes(
     ``brief_time`` anchors "new since the previous brief" to a brief, not to the reader's clock
     (PR #102 review): the dashboard passes the time of the day's archived brief (or the
     scheduled fire time); the morning job leaves it None, so its own ``report_time`` is used.
+    ``previous_brief`` is the latest archived brief before this one (PR #104 review), which
+    "new since" is measured from; None falls back to the previous XNYS session at the brief's
+    clock time (:func:`previous_brief_of`).
 
     The value shown is never a stale quote (PR #102 review): an intraday price stamped before
     its session's close, when that close of the same series is stored, gives way to the close;
@@ -540,16 +560,17 @@ def overnight_changes(
         fx_quotes.setdefault(r.instrument_id, []).append(r)
     nyse_prev = prev_business_day("XNYS", report_date)
     session = is_business_day("XNYS", report_date)
-    since = previous_brief_time(report_date, brief_time or report_time)
+    prev = previous_brief_of(report_date, brief_time or report_time, previous_brief)
+    since, brief_day = prev.report_time, prev.report_date
     # what that brief showed, point-in-time on ingested_at (a late print is new once)
     shown = {
-        r.instrument_id: r for r in _snapshot(duck, since, nyse_prev, exclude_tiers=exclude_tiers)
+        r.instrument_id: r for r in _snapshot(duck, since, brief_day, exclude_tiers=exclude_tiers)
     }
     # that brief also showed the foreign bars that were final by its time (as this one does), so
     # a Tokyo session it already scored is never scored again after a Tokyo holiday
-    for iid, bar in _finished_home_bars(duck, since, nyse_prev, exclude_tiers).items():
+    for iid, bar in _finished_home_bars(duck, since, brief_day, exclude_tiers).items():
         seen = shown.get(iid)
-        if seen is None or _session_day(seen) <= nyse_prev:
+        if seen is None or _session_day(seen) <= brief_day:
             shown[iid] = bar
     # a close after a print that brief showed is new only if it was not yet stored by then: the
     # earliest stored copy decides, since Yahoo stores its last ten days again on every run
@@ -575,9 +596,9 @@ def overnight_changes(
             if home is not None:
                 ch = _home_session_change(last, history, home)
             elif session:
-                ch = _price_change(last, history, nyse_prev)
+                ch = _price_change(last, history, nyse_prev, brief_day)
             else:
-                ch = _off_session_price_change(last, history)
+                ch = _off_session_price_change(last, history, brief_day)
         else:
             ch = _official_change(last, history)
         if (
@@ -612,11 +633,42 @@ def _exchange_name(home: HomeExchange) -> str:
 BRIEF_CLOCK_ET = "06:15"
 
 
-def previous_brief_time(report_date: date, brief_time: datetime) -> datetime:
-    """The previous scheduled brief (aware UTC): the previous XNYS session at ``brief_time``'s ET
-    clock time (the brief's own time, never a reader's clock). "New since the previous brief"
-    (P-024) compares with what that brief showed."""
-    return et_to_utc(prev_business_day("XNYS", report_date), f"{to_et(brief_time):%H:%M}")
+@dataclass(frozen=True)
+class PreviousBrief:
+    """A brief that actually ran: the ET date it reported and its report time (aware UTC),
+    read from the archive (``report.archived.previous_brief``)."""
+
+    report_date: date
+    report_time: datetime
+
+
+def previous_brief_of(
+    report_date: date, brief_time: datetime, archived: PreviousBrief | None = None
+) -> PreviousBrief:
+    """The brief "new since the previous brief" (P-024) compares with (PR #104 review).
+
+    ``archived`` is the latest brief archived before this report: used when it reported an
+    earlier date and was written by ``brief_time``. That is the brief readers last received: a
+    holiday brief that a manual run archived, or an older one when a scheduled run was missed.
+    Otherwise (nothing archived, as in tests and before the first run) the previous XNYS session
+    at ``brief_time``'s ET clock time: the scheduled morning job runs on XNYS sessions only
+    (``pipeline/jobs.py``), so no brief runs on a holiday or a weekend, and the session after
+    an XNYS holiday ranks the holiday's values once."""
+    if (
+        archived is not None
+        and archived.report_date < report_date
+        and ensure_utc(archived.report_time) <= ensure_utc(brief_time)
+    ):
+        return PreviousBrief(archived.report_date, ensure_utc(archived.report_time))
+    day = prev_business_day("XNYS", report_date)
+    return PreviousBrief(day, et_to_utc(day, f"{to_et(brief_time):%H:%M}"))
+
+
+def previous_brief_time(
+    report_date: date, brief_time: datetime, archived: PreviousBrief | None = None
+) -> datetime:
+    """The previous brief's report time (aware UTC), :func:`previous_brief_of`."""
+    return previous_brief_of(report_date, brief_time, archived).report_time
 
 
 #: the US cash close (ET): an intraday price stamped before it, on a day whose own close is
@@ -879,17 +931,62 @@ def _daily_closes(history: list[ValueRow], on: date) -> list[ValueRow]:
     return [r for r in history if r.field == "close" and r.interval == "1d" and _et(r) == on]
 
 
-def _price_change(last: ValueRow, history: list[ValueRow], nyse_prev: date) -> ChangeRow:
+def _holiday_closes(
+    last: ValueRow, history: list[ValueRow], base: date, brief_day: date
+) -> list[ValueRow]:
+    """A future's own daily close of a session it traded on an XNYS holiday (CME's Thanksgiving
+    session), when the previous brief covered that holiday (it ran on the holiday or later,
+    ``brief_day``): the latest stored close dated on an XNYS holiday weekday after the XNYS
+    session ``base`` and before the value's own day, of the same series as the close of
+    ``base`` it would otherwise be measured from. Empty for anything but a future, or when none
+    is stored. A bar of another source on the holiday is never used (it may be a stale or wrong
+    row, not that market's session), nor a weekend bar of a source without a weekend filter.
+
+    When no brief covered the holiday (the scheduled case: no brief runs on one), the holiday
+    session's move belongs in the next brief, measured from the last close the previous brief
+    showed, so this is empty and the caller keeps ``base``."""
+    if last.kind != "future":
+        return []
+    ref, _ = _pick_close(last, _daily_closes(history, base))
+    if ref is None:
+        return []
+    series = (ref.source, ref.dataset, ref.field)
+    day = _session_day(last)
+    own = [
+        r
+        for r in history
+        if r.interval == "1d"
+        and (r.source, r.dataset, r.field) == series
+        and base < _et(r) < day
+        and _et(r) <= brief_day
+        and _et(r).weekday() < 5
+        and not is_business_day("XNYS", _et(r))
+    ]
+    latest = max((_et(r) for r in own), default=None)
+    return [r for r in own if _et(r) == latest]
+
+
+def _price_change(
+    last: ValueRow, history: list[ValueRow], nyse_prev: date, brief_day: date
+) -> ChangeRow:
     if last.interval == "1d" and _et(last) >= nyse_prev:
         return _change(last, None, BASIS_NYSE_CLOSE, "no_move_yet")
+    if holiday := _holiday_closes(last, history, nyse_prev, brief_day):
+        day = _et(holiday[0])
+        return _close_change(last, holiday, session_close_basis(day), day)
     return _close_change(last, _daily_closes(history, nyse_prev), BASIS_NYSE_CLOSE, nyse_prev)
 
 
-def _off_session_price_change(last: ValueRow, history: list[ValueRow]) -> ChangeRow:
+def _off_session_price_change(
+    last: ValueRow, history: list[ValueRow], brief_day: date
+) -> ChangeRow:
     """Price change on a day that is not an XNYS session (module docstring, T60 bug 4)."""
     # S <= L: the session before S. S > L (a holiday trade): L itself, which is also the
     # session before S, since no session lies between L and the report date.
     base = prev_business_day("XNYS", _et(last))
+    if holiday := _holiday_closes(last, history, base, brief_day):
+        base = _et(holiday[0])
+        return _close_change(last, holiday, session_close_basis(base), base)
     return _close_change(last, _daily_closes(history, base), session_close_basis(base), base)
 
 

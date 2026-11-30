@@ -41,6 +41,8 @@ from deskbrief.timeutil import et_date, utc_now
 if TYPE_CHECKING:
     import duckdb
 
+    from deskbrief.query import PreviousBrief
+
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="deskbrief")
@@ -222,8 +224,13 @@ def _cmd_diagnose_changes(args: argparse.Namespace) -> int:
         print(f"storage unavailable: {type(exc).__name__}", file=sys.stderr)
         return 1
     cut = et_to_utc(args.date, args.time)
+    from deskbrief.report.archived import previous_brief
+
+    previous = previous_brief(store, args.date, cut)  # never raises
     try:
-        lines = diagnose_changes_lines(conn, config, args.date, cut, values=not args.no_values)
+        lines = diagnose_changes_lines(
+            conn, config, args.date, cut, values=not args.no_values, previous=previous
+        )
     except Exception as exc:  # a lazy read of the store failed mid-query
         print(f"diagnose: read failed: {type(exc).__name__}", file=sys.stderr)
         return 1
@@ -239,8 +246,12 @@ def diagnose_changes_lines(
     cut: datetime,
     *,
     values: bool = True,
+    previous: PreviousBrief | None = None,
 ) -> list[str]:
-    """The text ``diagnose changes`` prints (one string per line); see ``_cmd_diagnose_changes``."""
+    """The text ``diagnose changes`` prints (one string per line); see ``_cmd_diagnose_changes``.
+
+    ``previous`` is the latest archived brief before the report (PR #104 review), as the
+    morning job passes it; None uses the scheduled previous brief."""
     from deskbrief import query
     from deskbrief.report.model import BriefModel
     from deskbrief.timeutil import to_et
@@ -258,7 +269,7 @@ def diagnose_changes_lines(
         )
         return f"{text} value={r.value:.6g}" if values else text
 
-    changes = query.overnight_changes(duck, report_date, cut)
+    changes = query.overnight_changes(duck, report_date, cut, previous_brief=previous)
     stored = _stored_series(duck, cut)
     et_cut = to_et(cut)
     out = [
@@ -286,7 +297,7 @@ def diagnose_changes_lines(
             out.append(f"  rankable  {ranked}")
         series = stored.get(inst.id, [])
         out.append("  series    " + ("; ".join(series) if series else "none stored"))
-    model = BriefModel.from_store(duck, config, report_date, cut)
+    model = BriefModel.from_store(duck, config, report_date, cut, previous_brief=previous)
     moves = [n for n in model.notable if n.kind == "move"]
     out += ["", f"# notable moves the brief scored ({len(moves)}):"]
     out += [f"  {n.text if values else n.instrument_id}" for n in moves] or ["  none"]

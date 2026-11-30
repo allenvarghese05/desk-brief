@@ -51,6 +51,7 @@ from deskbrief.query import (
     EventItem,
     HealthSummary,
     Lineage,
+    PreviousBrief,
     SeriesKey,
     ValueRow,
     field_label,
@@ -395,6 +396,7 @@ class BriefModel:
         exclude_tiers: Collection[int] = (),
         health_date: date | None = None,
         brief_time: datetime | None = None,
+        previous_brief: PreviousBrief | None = None,
     ) -> Self:
         """Build the brief for ET ``report_date`` as known at ``report_time`` (aware UTC).
 
@@ -414,13 +416,23 @@ class BriefModel:
         than to ``report_time``'s clock: the dashboard passes the day's archived brief time (or
         the scheduled one), so its ranking is the brief's at any hour (PR #102 review). The
         default ``None`` uses ``report_time``, which is the brief's own time in the morning job.
+
+        ``previous_brief`` (keyword-only) is the latest brief archived before this one
+        (``report.archived.previous_brief``, PR #104 review): "new since the previous brief" is
+        measured from the brief readers last received. The default ``None`` uses the previous
+        XNYS session at the brief's clock time (``query.previous_brief_of``).
         """
         report_time = ensure_utc(report_time)
         anchor = ensure_utc(brief_time) if brief_time is not None else report_time
         changes = {
             c.last.instrument_id: c
             for c in overnight_changes(
-                duck, report_date, report_time, exclude_tiers=exclude_tiers, brief_time=anchor
+                duck,
+                report_date,
+                report_time,
+                exclude_tiers=exclude_tiers,
+                brief_time=anchor,
+                previous_brief=previous_brief,
             )
         }
         snapshot = tuple(c.last for c in changes.values())  # ordered by instrument_id
@@ -490,7 +502,7 @@ class BriefModel:
             movers=movers,
             read=read,
             caveats=caveats,
-            previous_brief=previous_brief_time(report_date, anchor),
+            previous_brief=previous_brief_time(report_date, anchor, previous_brief),
             subject=_subject(read, report_time),
             snapshot=_snapshot(config, sections, caveats, report_time),
         )
