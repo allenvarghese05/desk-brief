@@ -1,14 +1,14 @@
 Desk Brief · Mon 16 Nov · 07:00 ET
 No clear read. 1 market moved more than usual.
 
-S&P futures (check) fell 1.6%, a 3.5σ day. EUR/USD rose 0.4% as of Fri.
+S&P futures (check) fell 1.6%, 3.5σ larger than usual for the move since previous NYSE close (13 Nov). EUR/USD rose 0.4% as of Fri.
 Every number matches the stored data (1 of 1).
 
 No regime rule met.
 
 MOVED MORE THAN USUAL
-  S&P fut (check): 5,885.67 −1.6%, 3.5σ (Yahoo, delayed, 06:58)
-  σ compares the move with that market's last 30 daily moves, for values new since the Fri 07:00 brief.
+  S&P fut (check): 5,885.67 −1.6% (Yahoo, delayed, 06:58), 3.5σ larger than usual for the move since previous NYSE close (13 Nov)
+  σ is the size of a move against the usual size of that market's last 30 daily moves, never its direction, for values new since the Fri 07:00 brief.
 
 TODAY (ET)
   08:30  Durable goods orders, Oct · prior +1.4% (FRED)

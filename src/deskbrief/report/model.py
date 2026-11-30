@@ -231,7 +231,18 @@ class Mover:
     as_of_text: str
     basis: str  # the baseline with its date ("previous NYSE close (13 Nov)")
     check: bool = False  # a Check before using item names this market
-    text: str = ""  # one sentence: "HY OAS +27bp is 3.6σ vs prior 30 daily moves"
+    # one sentence (P-026): "HY OAS +27bp since previous official value (13 Nov) is 3.6σ larger
+    # than usual (prior 30 daily moves)"
+    text: str = ""
+    # the move sigma scores (P-026, T68): "since previous official value (13 Nov)"
+    window: str = ""
+
+    @property
+    def label(self) -> str:
+        """Sigma as size, with its window (:func:`sigma_label`): every surface prints this. A
+        mover read from a model.json older than T68 has no window and says the size only."""
+        size = size_text(self.sigma)
+        return f"{size} for the move {self.window}" if self.window else size
 
 
 @dataclass(frozen=True)
@@ -795,17 +806,39 @@ def _headline(config: Config, rows: dict[str, Row]) -> Headline:
     return Headline(tuple(items), "Overnight: " + " · ".join(parts))
 
 
+@dataclass(frozen=True)
+class CheckCounts:
+    """The one check count (P-026, T68): Home's "n/m checks pass (x fail, y warn)" and Data
+    health's Failing, Warnings and Passing tiles both read it from ``query.health_summary``.
+    A cross-check counts once (its ``consistency`` copy in ``dq_results`` is left out there);
+    skipped checks are not counted."""
+
+    passed: int
+    warned: int
+    failed: int
+
+    @property
+    def total(self) -> int:
+        return self.passed + self.warned + self.failed
+
+
+def check_counts(s: HealthSummary) -> CheckCounts:
+    """DQ results and cross-checks of the latest run, each counted once (:class:`CheckCounts`)."""
+    return CheckCounts(
+        passed=s.n_pass + s.n_xcheck_pass,
+        warned=s.n_warn + s.n_xcheck_warn,
+        failed=s.n_fail + s.n_xcheck_fail,
+    )
+
+
 def _health(s: HealthSummary) -> HealthBlock:
-    total = s.n_checks - s.n_skip
-    if total == 0:
+    c = check_counts(s)
+    if c.total == 0:
         return HealthBlock("unknown", f"No data-quality results recorded for {s.target_date}", s)
-    passed = s.n_pass + s.n_xcheck_pass
-    fails = s.n_fail + s.n_xcheck_fail
-    warns = s.n_warn + s.n_xcheck_warn
-    status = "fail" if fails else "warn" if warns else "ok"
-    text = f"{passed}/{total} checks pass"
-    if fails or warns:
-        text += f" ({fails} fail, {warns} warn)"
+    status = "fail" if c.failed else "warn" if c.warned else "ok"
+    text = f"{c.passed}/{c.total} checks pass"
+    if c.failed or c.warned:
+        text += f" ({c.failed} fail, {c.warned} warn)"
     return HealthBlock(status, text, s)
 
 
@@ -817,6 +850,60 @@ def _health(s: HealthSummary) -> HealthBlock:
 #: why a move measured against an intraday baseline (an FX pair's New York 17:00 quote) has no
 #: sigma, so is never ranked: every surface that shows the pair says it (PR #102 review round 2)
 NO_DAILY_BASIS_NOTE = "no sigma: no daily history of its own basis"
+
+
+def size_text(sigma: float) -> str:
+    """Sigma as size against usual (P-026, T68): "3.6σ larger than usual", "0.4σ smaller than
+    usual", or "usual size" when it rounds to zero.
+
+    The brief's sigma is the T20 anomaly score, |move| against the mean and spread of the
+    |daily moves| before it: it measures size only. A value below zero is a move smaller than
+    usual, never a fall, so the wording never carries a sign or a direction word."""
+    z = round(sigma, 1)
+    if z > 0:
+        return f"{z:.1f}σ larger than usual"
+    if z < 0:
+        return f"{-z:.1f}σ smaller than usual"
+    return "usual size"
+
+
+def sigma_window(change: ChangeRow) -> str:
+    """The move a sigma scores, by its baseline and that baseline's date (P-026, T68):
+    "since previous NYSE close (19 Nov)". A sigma is never printed without it."""
+    assert change.previous is not None
+    prev = to_et(change.previous.as_of)
+    return f"since {change.basis} ({prev.day} {prev:%b})"
+
+
+def sigma_label(sigma: float, change: ChangeRow) -> str:
+    """Sigma as size with its window (P-026, T68), worded once for every surface: "3.6σ larger
+    than usual for the move since previous NYSE close (19 Nov)"."""
+    return f"{size_text(sigma)} for the move {sigma_window(change)}"
+
+
+def size_score(last: float, prior: np.ndarray) -> float | None:
+    """The T20 anomaly score of one move (``checks.anomaly``): ``last`` (an absolute move from
+    ``daily_moves``) against the mean and sample std of the finite moves in ``prior``, rounded
+    to 0.01. None when fewer than ``MIN_MOVES`` earlier moves, a non-finite move or a window
+    with no spread leave nothing to score. The brief's ranking and the tearsheet's last close
+    both call this, so one move has one sigma (P-026)."""
+    prior = prior[np.isfinite(prior)]
+    std = float(prior.std(ddof=1)) if len(prior) > 1 else 0.0
+    if len(prior) < MIN_MOVES or not np.isfinite(last) or std < 1e-12:
+        return None
+    return round((last - float(prior.mean())) / std, 2)
+
+
+def last_close_sigma(closes: Sequence[float], unit: str, window: int) -> tuple[float | None, int]:
+    """The brief's sigma (:func:`size_score`) of a daily series' last move, the move into its
+    last close, against the ``window`` moves before it; and how many earlier moves it used. The
+    same scoring as :func:`_scores` for a change whose baseline is the close before."""
+    moves = daily_moves(np.asarray(closes, dtype=float), unit)
+    if len(moves) == 0:
+        return None, 0
+    prior = moves[:-1][-window:]
+    prior = prior[np.isfinite(prior)]
+    return size_score(float(moves[-1]), prior), len(prior)
 
 
 @dataclass(frozen=True)
@@ -884,14 +971,13 @@ def _scores(
         prior = series_moves[-window:]
         prior = prior[np.isfinite(prior)]
         last = float(daily_moves(np.array([ch.previous.value, ch.last.value]), unit)[0])
-        std = float(prior.std(ddof=1)) if len(prior) > 1 else 0.0
-        if len(prior) < MIN_MOVES or not np.isfinite(last) or std < 1e-12:
+        z = size_score(last, prior)
+        if z is None:
             out[iid] = _Score(
                 None, len(prior), f"no sigma: fewer than {MIN_MOVES} earlier daily moves stored"
             )
             continue
-        z = (last - float(prior.mean())) / std
-        out[iid] = _Score(round(z, 2), len(prior), None)
+        out[iid] = _Score(z, len(prior), None)
     return out
 
 
@@ -917,8 +1003,10 @@ def _movers(config: Config, rows: dict[str, Row], scores: dict[str, _Score]) -> 
         assert ch.change is not None
         assert row.tier is not None
         assert row.as_of is not None
+        window = sigma_window(ch)
         text = (
-            f"{_short(iid)} {row.change_text} is {sc.sigma:.1f}σ vs prior {sc.n_moves} daily moves"
+            f"{_short(iid)} {row.change_text} {window} is {size_text(sc.sigma)} "
+            f"(prior {sc.n_moves} daily moves)"
         )
         out.append(
             Mover(
@@ -938,6 +1026,7 @@ def _movers(config: Config, rows: dict[str, Row], scores: dict[str, _Score]) -> 
                 as_of_text=row.as_of_text,
                 basis=_basis_text(ch),
                 text=text,
+                window=window,
             )
         )
     return tuple(
@@ -1510,6 +1599,7 @@ __all__ = [
     "NOTE_SILENT_REASONS",
     "BriefModel",
     "Caveat",
+    "CheckCounts",
     "Event",
     "Headline",
     "HeadlineItem",
@@ -1524,5 +1614,11 @@ __all__ = [
     "Section",
     "SnapGroup",
     "SnapRow",
+    "check_counts",
     "field_label",
+    "last_close_sigma",
+    "sigma_label",
+    "sigma_window",
+    "size_score",
+    "size_text",
 ]

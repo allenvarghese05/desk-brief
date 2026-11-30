@@ -57,7 +57,7 @@ from deskbrief.query import (
     like_for_like,
     source_name,
 )
-from deskbrief.report.model import SHORT_LABELS, SPREAD_ID, Row, Section
+from deskbrief.report.model import SHORT_LABELS, SPREAD_ID, Row, Section, sigma_label
 from deskbrief.timeutil import to_et
 
 NO_CHECKS = "No checks yet"
@@ -314,9 +314,6 @@ def strip_lead(lead: str) -> str:
     return f'<div class="db-sx-lead"><span class="db-sr">Changes: </span>{escape(lead)}</div>'
 
 
-_SIGMA = re.compile(r"is (\d+(?:\.\d+)?)σ")
-
-
 def _across_gap(row: Row) -> bool:
     """The latest move spans a gap in the data (the tearsheet's rule: more than
     ``GAP_BDAYS`` business days between the two values), so no sigma is shown for it."""
@@ -329,24 +326,22 @@ def _across_gap(row: Row) -> bool:
 
 
 def sigmas(ov: Overview) -> dict[str, tuple[str, str]]:
-    """The day's unusual moves as ``{instrument id: (sigma text, sentence for screen readers)}``.
+    """The day's movers as ``{instrument id: (sigma text, the move with its size label)}``.
 
-    These are the report's own notable moves (at least the anomaly threshold away from each
-    instrument's recent daily moves); P-022 shows them as a tag on the watchlist row. A move
-    across a gap in the data gets no tag (the risk card says "no data" for it). The sentence
-    names the instrument by its display name, never by its raw id."""
+    These are ``BriefModel.movers``, the report's one ranking (sigma at or above the anomaly
+    warn level, so always larger than usual); P-022 shows them as a compact tag on the strip
+    and watchlist row. The tag's screen-reader text and the row's hover say the full label,
+    size against usual and its window, exactly as the email prints it (P-026,
+    ``Mover.label``). A move across a gap in the data gets no tag (the risk card says "no
+    data" for it). The sentence names the instrument by its display name, never its raw id."""
     rows = {r.instrument_id: r for s in ov.sections for r in s.rows}
     out: dict[str, tuple[str, str]] = {}
-    for n in ov.moves:
-        m = _SIGMA.search(n.text)
-        iid = n.instrument_id
-        if not iid or not m or iid in out:
-            continue
+    for m in ov.movers:
+        iid = m.instrument_id
         row = rows.get(iid)
-        if row is not None and _across_gap(row):
+        if iid in out or row is None or _across_gap(row):
             continue
-        text = n.text.replace(iid, short(row)) if row is not None else n.text
-        out[iid] = (f"{m.group(1)}σ", text)
+        out[iid] = (f"{m.sigma:.1f}σ", f"{short(row)} {m.change_text}: {m.label}")
     return out
 
 
@@ -362,7 +357,7 @@ def sigma_tag(sig: tuple[str, str] | None) -> str:
     if sig is None:
         return ""
     return (
-        f'<span class="db-sig">{escape(sig[0])}<span class="db-sr"> (unusual move: '
+        f'<span class="db-sig">{escape(sig[0])}<span class="db-sr"> (moved more than usual: '
         f"{escape(sig[1])})</span></span>"
     )
 
@@ -397,10 +392,11 @@ def _why_sr(row: Row) -> str:
     return f" ({escape(note)})" if note else ""
 
 
-def _row_tip(row: Row, now: datetime) -> str:
+def _row_tip(row: Row, now: datetime, size: str = "") -> str:
     """The hover content every watchlist row has (P-023): full name, field, tier, source and
-    as-of. A CSS tooltip (``.db-wl-tip``), shown on hover and on keyboard focus of the row's
-    button; ``aria-hidden`` because the row's screen-reader text says the same."""
+    as-of, and for a mover its sigma as size with its window (``size``, P-026). A CSS tooltip
+    (``.db-wl-tip``), shown on hover and on keyboard focus of the row's button; ``aria-hidden``
+    because the row's screen-reader text says the same."""
     if not row.available:
         facts = "no data"
     else:
@@ -413,6 +409,8 @@ def _row_tip(row: Row, now: datetime) -> str:
         note = getattr(row, "sigma_note", None)
         if note:  # an FX pair is never ranked; a proxy's underlying is (round 2)
             facts += f" · {escape(note)}"
+    if size:
+        facts += f'<span class="db-wl-tip-l">{escape(size)}</span>'
     return (
         f'<span class="db-tip db-wl-tip" role="tooltip" aria-hidden="true">'
         f'<b>{escape(row.name)}</b><span class="db-wl-tip-l">{facts}</span></span>'
@@ -464,7 +462,7 @@ def wl_row(
     current = ' aria-current="true"' if row.instrument_id == sel else ""
     return (
         f'<a class="{cls}" data-db-id="{escape(row.instrument_id)}"{current}>'
-        f"{_row_tip(row, now)}{name}{cells}</a>"
+        f"{_row_tip(row, now, sig[1] if sig else '')}{name}{cells}</a>"
     )
 
 
@@ -610,7 +608,9 @@ def label(title: str, aside: str = "") -> str:
 def chart_header(row: Row, now: datetime) -> str:
     """The hero (P-023): its label (short name over a hairline, the full name on the right),
     the figure with its glyph and caveat words, one pill holding the 1D change and its basis,
-    and one quiet provenance line: field, tier, as-of and source."""
+    the change's sigma as size with its own window on a line of its own (P-026: never a signed
+    figure inside the pill, which read as the change's direction), and one quiet provenance
+    line: field, tier, as-of and source."""
     head = (
         f'<div class="db-label db-ch"><span class="db-ch-name">{escape(short(row))}</span>'
         f'<span class="db-ch-sub">{escape(row.name)}</span></div>'
@@ -618,16 +618,18 @@ def chart_header(row: Row, now: datetime) -> str:
     if not row.available:
         return head + f'<div class="db-ch-value db-unavailable">{NO_DATA}</div>'
     p = provenance_of(row, now)
+    size = ""
     if _has_change(row):
         tone = direction(row.change_text).removeprefix("db-")
         chg = change_cell(row.change_text, p, row.basis, compact=True, glyph=False)
         basis = basis_text(row)
-        sig = f" · {row.sigma:.1f}σ" if row.sigma is not None else ""
         pill = (
             f'<span class="db-pill db-pill-{tone}">{chg}'
-            + (f'<span class="db-pill-basis">1D · {escape(basis)}{sig}</span>' if basis else "")
+            + (f'<span class="db-pill-basis">1D · {escape(basis)}</span>' if basis else "")
             + "</span>"
         )
+        if row.sigma is not None and row.change is not None:
+            size = f'<div class="db-ch-size">{escape(sigma_label(row.sigma, row.change))}</div>'
     else:
         why = row.change.note if row.change is not None and row.change.note else ""
         pill = f'<span class="db-pill-none">{_no_change("no change yet")}</span>' + (
@@ -651,7 +653,7 @@ def chart_header(row: Row, now: datetime) -> str:
     return (
         head + '<div class="db-ch-price">'
         f'<span class="db-ch-value">{value_cell(row.value_text, p, compact=True, show_as_of=False)}'
-        f"</span>{pill}</div>"
+        f"</span>{pill}</div>{size}"
         f'<div class="db-ch-foot">{line}</div>'
     )
 
@@ -763,6 +765,7 @@ def _css() -> str:
 .db-pill-basis {{ color: {t.SECONDARY}; font-size: {t.SIZE_META}px; font-weight: 400; }}
 .db-pill-none {{ font-size: {t.SIZE_BODY}px; }}
 .db-pill-why {{ color: {t.META}; font-size: {t.SIZE_META}px; }}
+.db-ch-size {{ color: {t.SECONDARY}; font-size: {t.SIZE_META}px; margin-top: 8px; }}
 .db-ch-foot {{ color: {t.META}; font-size: {t.SIZE_META}px; margin-top: 12px; }}
 .db-ch-foot .db-tier {{ color: {t.META}; }}
 @media (max-width: 640px) {{ .db-ch-value {{ font-size: {t.SIZE_HERO_PHONE}px; }} }}

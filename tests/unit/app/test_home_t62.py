@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -19,7 +20,7 @@ from test_home import Run, page
 
 from brief_synth import FRI, MON, MON_0700, THU, World, daily, et, monday_rows, tick
 from deskbrief.calendars import is_business_day
-from deskbrief.report.model import BriefModel
+from deskbrief.report.model import BriefModel, last_close_sigma, sigma_label, size_text
 
 REPO = Path(__file__).resolve().parents[3]
 YH = {"source": "yahoo", "dataset": "history", "tier": 2}
@@ -269,7 +270,11 @@ def test_hero_shows_sigma_or_why_there_is_none(tmp_path: Path) -> None:
 
     es = _row(tmp_path / "a", price("ES_F", -8, 6000.0, unit="index_pts"), "ES_F")
     assert es.sigma is not None
-    assert f"· {es.sigma:.1f}σ</span>" in panels.chart_header(es, MON_0700)
+    head = panels.chart_header(es, MON_0700)
+    # P-026: size against usual on its own line, naming the move it scores; never in the pill
+    want = f"{es.sigma:.1f}σ larger than usual for the move since previous NYSE close (13 Nov)"
+    assert f'<div class="db-ch-size">{want}</div>' in head
+    assert "σ" not in head.split('class="db-pill-basis">', 1)[1].split("</span>", 1)[0]
     own = {"source": "yahoo", "dataset": "history", "field": "close", "tier": 2, "unit": "pct"}
     tsy = {"source": "treasury", "dataset": "par_curve", "field": "yield", "unit": "pct"}
     rows = [
@@ -326,3 +331,131 @@ def test_a_proxy_kept_out_of_the_ranking_says_why_beside_its_sigma(tmp_path: Pat
 def test_no_title_attribute_in_v4_markup(run_home: Run, mode: str) -> None:
     at: AppTest = run_home(mode, rows=desk_rows())
     assert " title=" not in page(at)
+
+
+# ---------------------------------------------------------------------------
+# T68 (P-026): one sigma per move, labelled as size, naming its window
+# ---------------------------------------------------------------------------
+
+TSY = {"source": "treasury", "dataset": "par_curve", "field": "yield", "unit": "pct"}
+#: a sigma figure as any surface prints it
+SIGMA = re.compile(r"(\d+\.\d)σ")
+#: what must follow every sigma figure a reader sees: size against usual and its window
+SIZE_LABEL = r"(\d+\.\d)σ (larger|smaller) than usual for the move since [^()]+ \(\d+ \w{3}\)"
+
+
+def official(iid: str, k: float, step: float = 0.01) -> list[dict[str, Any]]:
+    """An official daily yield to Thursday, moving by the 1-5 step cycle, and Friday's value
+    ``k`` steps from Thursday's (8 steps is a mover, 1 step is smaller than usual)."""
+    rows, v, d, n = [], 4.0, date(2026, 9, 1), 0
+    while d <= THU:
+        if is_business_day("XNYS", d):
+            rows.append(daily(iid, d, round(v, 6), **TSY))
+            v += (1 if n % 2 == 0 else -1) * CYCLE[n % 5] * step
+            n += 1
+        d += timedelta(days=1)
+    return [*rows, daily(iid, FRI, round(rows[-1]["value"] + k * step, 6), **TSY)]
+
+
+def _model(tmp_path: Path, *series: list[dict[str, Any]]) -> tuple[World, BriefModel]:
+    w = World(tmp_path)
+    w.observations([r for s in series for r in s])
+    return w, BriefModel.from_store(w.connect(), w.config, MON, MON_0700)
+
+
+def _row_of(m: BriefModel, iid: str) -> Any:
+    return next(r for r in m.rows() if r.instrument_id == iid)
+
+
+def test_one_sigma_per_move_on_every_surface(tmp_path: Path) -> None:
+    """For one market and one window, the hero, the strip and watchlist tag, the email (HTML and
+    text) and the templated note print the same sigma, with the same label and window."""
+    from app.components import panels
+
+    from deskbrief.report import note as note_mod
+    from deskbrief.report.html import render_html, render_text
+
+    _, m = _model(tmp_path, price("ES_F", -8, 6000.0, unit="index_pts"))
+    (es,) = m.movers
+    r = _row_of(m, "ES_F")
+    assert r.sigma is not None
+    assert r.change is not None
+    label = es.label
+    assert label == sigma_label(r.sigma, r.change)  # the ranking's sigma is the row's
+    window = "since previous NYSE close (13 Nov)"
+    assert label == f"{es.sigma:.1f}σ larger than usual for the move {window}"
+    hero = panels.chart_header(r, MON_0700)
+    ov = SimpleNamespace(sections=m.sections, movers=m.movers)
+    tag = panels.sigma_tag(panels.sigmas(ov)["ES_F"])  # type: ignore[arg-type]
+    email, text = render_html(m), render_text(m)
+    market = note_mod.markets(m, frozenset())["ES_F"]
+    for surface in (hero, tag, email, text):
+        assert label in surface
+        assert set(SIGMA.findall(surface)) == {f"{es.sigma:.1f}"}  # one value, everywhere
+    assert market.sigma == label
+    assert note_mod._sentence(market, "move_and_sigma")[0] == (
+        f"S&P futures fell {es.change_text.lstrip('−')}, {label}."
+    )
+
+
+def test_every_sigma_shown_names_its_window(tmp_path: Path) -> None:
+    """No sigma figure a reader sees stands alone: each is followed by size against usual and
+    the move it scores, in the hero (above or below usual) and the email."""
+    from app.components import panels
+
+    from deskbrief.report.html import render_html, render_text
+
+    _, m = _model(
+        tmp_path,
+        price("ES_F", -8, 6000.0, unit="index_pts"),
+        official("UST_2Y", 8),
+        price("GOLD_F", 1, 2000.0),  # a small move: below usual
+    )
+    heroes = [panels.chart_header(r, MON_0700) for r in m.rows() if r.sigma is not None]
+    assert len(heroes) == 3
+    assert any("smaller than usual" in h for h in heroes)
+    for s in [render_html(m), render_text(m), *heroes]:
+        n_sigma, n_labelled = len(SIGMA.findall(s)), len(re.findall(SIZE_LABEL, s))
+        assert n_sigma == n_labelled, s
+
+
+def test_a_sigma_below_zero_never_reads_as_a_direction(tmp_path: Path) -> None:
+    """A rise of a smaller size than usual (the walkthrough's positive change beside a negative
+    sigma): the hero says "smaller than usual" with the move's window, never a signed sigma
+    inside the change's pill, and the move gets no compact tag (it is not ranked)."""
+    from app.components import panels
+
+    _, m = _model(tmp_path, price("ES_F", 1, 6000.0, unit="index_pts"))
+    r = _row_of(m, "ES_F")
+    assert r.sigma is not None
+    assert r.sigma < 0
+    assert r.change_text.startswith("+")
+    hero = panels.chart_header(r, MON_0700)
+    want = f"{-r.sigma:.1f}σ smaller than usual for the move since previous NYSE close (13 Nov)"
+    assert f'<div class="db-ch-size">{want}</div>' in hero
+    assert not re.search(r"[−-]\d+\.\dσ", hero)
+    pill = hero.split('class="db-pill ', 1)[1].split('<div class="db-ch-size">', 1)[0]
+    assert "σ" not in pill
+    ov = SimpleNamespace(sections=m.sections, movers=m.movers)
+    assert panels.sigmas(ov) == {}  # type: ignore[arg-type]
+
+
+def test_tearsheet_latest_move_is_the_briefs_sigma_for_the_same_window(tmp_path: Path) -> None:
+    """The Risk panel's "Latest move" calls the brief's scoring on the last daily value and
+    says so. For an official yield the brief's move is that same window (Thu to Fri), so the
+    two print one value; it names its own dates."""
+    from app.components import data, tearsheet
+
+    w, m = _model(tmp_path, official("UST_2Y", 8), official("UST_10Y", 1))
+    window = w.config.checks.anomaly.window_days
+    for iid in ("UST_2Y", "UST_10Y"):  # above and below usual
+        r = _row_of(m, iid)
+        assert r.sigma is not None
+        bars = data.build_bars(w.connect(), MON_0700, iid, frozenset())
+        risk = tearsheet.risk_html(r, bars, window)
+        assert "<span>Latest move, Thu 12 Nov to Fri 13 Nov</span>" in risk
+        assert f'<span class="db-val">{size_text(r.sigma)}</span>' in risk
+        assert "sized as the brief sizes a move" in risk
+        assert set(SIGMA.findall(risk)) == {f"{abs(r.sigma):.1f}"}
+    closes = [b["value"] for b in official("UST_2Y", 8)]
+    assert last_close_sigma(closes, "pct", window) == (_row_of(m, "UST_2Y").sigma, 30)

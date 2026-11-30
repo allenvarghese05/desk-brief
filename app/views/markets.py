@@ -229,12 +229,12 @@ def _mode() -> str:
 
 def _watchlist(ov: data.Overview, query: str, sel: str, window: int = 30) -> None:
     names = _names(ov)
-    _html(st, panels.label("Watchlist", f"σ vs last {window} moves"))
+    _html(st, panels.label("Watchlist", f"σ = size vs last {window} moves"))
     mode = panels.BY_GROUP if query else _mode()
     sigs = panels.sigmas(ov)
     if not query and mode == panels.UNUSUAL:
         _html(st, '<div class="db-wl-head db-wl-head-mv" aria-hidden="true"><i></i>'
-                  "<span>Chg</span><span>σ</span></div>")  # fmt: skip
+                  "<span>Chg</span><span>Size</span></div>")  # fmt: skip
         movers = panels.movers_group(ov, sel)
         since = brief.when(ov.previous_brief)
         aside = f"since {since} brief" if since else ""
@@ -486,7 +486,8 @@ def _notes(config: Config, ov: data.Overview, row: Row, hidden: frozenset[int]) 
             _html(st, instrument.verdict_card_html(ladder, summary))
         with risk, st.container(key="db-risk"):
             bars = data.load_bars(config, iid, hidden)
-            _html(st, panels.label("Risk and range") + tearsheet.risk_html(row, bars))
+            window = config.checks.anomaly.window_days
+            _html(st, panels.label("Risk and range") + tearsheet.risk_html(row, bars, window))
             with st.container(key="db-links"):
                 if ladder and st.button(
                     "Lineage: source, fetch and raw file", key=f"src-{iid}", type="tertiary",
