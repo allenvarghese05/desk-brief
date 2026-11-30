@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, timedelta
+from html import escape
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -587,3 +588,44 @@ def test_latest_move_before_any_new_quote_scores_the_last_values_own_series(
     assert f'<span class="db-val">{size_text(z)}</span>' in risk
     assert "no daily series" not in risk
     assert "σ" not in panels.chart_header(r, now)
+
+
+def test_tearsheet_repeats_the_briefs_reason_when_it_declines_a_sigma(tmp_path: Path) -> None:
+    """PR #107 review round 3: Stooq (tier 3) has only a few recent SPY closes beside Yahoo's
+    full history. On a Saturday the brief measures Yahoo's Friday close against Stooq's
+    Thursday close and declines a sigma (too few values of the baseline's own series). For
+    that window the tearsheet repeats the brief's reason; it never rescores Yahoo's own move."""
+    from app.components import data, panels, tearsheet
+
+    yahoo = _cycle("SPY", 500.0, THU, {**YH, "unit": "USD"})
+    yahoo.append(daily("SPY", FRI, round(yahoo[-1]["value"] * (1 - 8 * 0.002), 6), unit="USD",
+                       **YH))  # fmt: skip
+    stooq = [
+        daily("SPY", r_["d"], round(r_["v"] * 1.001, 6), unit="USD", **STOOQ)
+        for r_ in ({"d": THU - timedelta(days=k), "v": 500.0} for k in (0, 1, 2, 3, 6))
+    ]
+    w = World(tmp_path)
+    w.observations([*yahoo, *stooq])
+    m = BriefModel.from_store(w.connect(), w.config, SAT, SAT_1000)
+    r = _row_of(m, "SPY")
+    assert r.change is not None
+    assert r.change.previous is not None
+    assert (r.change.previous.source, r.change.last.source) == ("stooq", "yahoo")
+    assert r.change.rankable
+    assert r.sigma is None
+    assert r.sigma_note is not None
+    assert "fewer than" in r.sigma_note
+    window = w.config.checks.anomaly.window_days
+    own = [x["value"] for x in yahoo]
+    assert last_close_sigma(own, "USD", window)[0] is not None  # what a rescore would print
+    feed = tearsheet.scored_feed(w.connect(), r, window, frozenset(), SAT_1000)
+    risk = tearsheet.risk_html(r, data.build_bars(w.connect(), SAT_1000, "SPY", frozenset()),
+                               window, feed)  # fmt: skip
+    latest = risk.split("<span>Latest move, Thu 12 Nov to Fri 13 Nov</span>", 1)[1]
+    latest = latest.split("</div>", 1)[0]
+    assert "no data" in latest
+    assert escape(r.sigma_note) in latest
+    assert "σ" not in latest
+    hero = panels.chart_header(r, SAT_1000)
+    assert escape(r.sigma_note) in hero
+    assert not SIGMA.findall(hero)
