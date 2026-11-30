@@ -1344,7 +1344,7 @@ Order:
 - **T70** after T69. Both may edit `config.yaml` instrument entries, so the second to merge rebases.
 - **T71** is a probe, run in the week after the 6 Dec 2026 launch. Its code waits for the planner's follow-up ruling and the owner's H12.
 - **T72** waits for H11 and H13, and goes after T69 and T70 in the `config.yaml` instrument entries: it rebases on whichever of them merged last.
-- **T73** (`contract:`) can start any time. **T74** waits for T73 and T68. Both come from P-027.
+- **T73** (`contract:`) can start any time. **T74** waits for T73 and T68. Both come from P-027. T74's `config.yaml` edit is the Yahoo dataset entry only; it rebases on T70 or T72 if either merges first.
 
 The Phase 4C to 4E rules still apply: provenance, the synthetic store for screenshots, no `title` attributes, hosted mode never shows tier 1, the flat-CSS checker on every CSS source, tests outside Owns, and no regressions.
 
@@ -1377,7 +1377,7 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
 - **Depends:** T67 merged · **Owns:**
   - `src/deskbrief/checks/completeness.py`;
   - `src/deskbrief/sources/yahoo.py` (futures `history` only);
-  - `src/deskbrief/query.py` (a roll caveat on a change only);
+  - (moved to T74 by P-027) `src/deskbrief/query.py` (a roll caveat on a change only);
   - `docs/sources/yahoo.md`;
   - `tests/unit/checks/*`, `tests/unit/sources/test_yahoo*.py` and `tests/unit/test_query*.py` for these.
 - Deliverables:
@@ -1385,7 +1385,7 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
     - The minute-bar ratio rule is `_minutes` in `completeness.py`, which already shortens the expected session on an early close; `_early` (the missing-feed rule) warns only for `SIFMA_US` schedules. Find out whether the expected count was right and thin IEX trading left minutes empty.
     - Fix the cause. If it is thin trading, an early-close day warns rather than fails, as `SIFMA_US` already does.
   - **Futures daily bars across a holiday.** After Thanksgiving the stored Yahoo daily history for equity futures ended at the Wednesday close, while the quote and single stocks' history reached Friday. Find out why the Friday half-day bar is missing and store it. If it cannot be stored from Yahoo's history, stop and ask the planner (a footer note would edit T68's files).
-  - **Contract rolls.** Over the same days Brent's move and WTI's differed by more than their related-pair limit, which looks like Yahoo's continuous `BZ=F` rolling to the next contract.
+  - **(Moved to T73 and T74 by P-027.) Contract rolls.** Over the same days Brent's move and WTI's differed by more than their related-pair limit, which looks like Yahoo's continuous `BZ=F` rolling to the next contract.
     - Confirm the cause on the stored data.
     - If it is a roll, a change across a roll gets `ChangeRow.unranked_reason` ("contract roll"). `chart_header` already prints "not ranked: …" and the related-pair check already skips unranked changes, so no new marker is needed in `panels.py` (T68's).
     - Detect the roll from what is already stored (for example the futures daily closes against the quote, or a gap the official tier-3 series does not show). `docs/sources/yahoo.md` records how, and its limits.
@@ -1395,7 +1395,7 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
     - an early-close day with a short, thin session warns and does not fail;
     - a full day below the limit still fails;
     - a futures history spanning a holiday half day keeps that bar;
-    - a change spanning a roll is marked, unranked and left out of related pairs;
+    - (moved to T74 by P-027) a change spanning a roll is marked, unranked and left out of related pairs;
     - an ordinary day is unchanged.
   - No real provider values in fixtures or the PR.
 - **Contract rolls moved out (P-027, 2026-11-30).**
@@ -1457,41 +1457,67 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
 
 #### T73 — Contract: record the futures contract behind each continuous series (P-027)
 - **Depends:** none · **Owns:**
-  - `src/deskbrief/schemas.py`: one new table, `futures_contracts`, plus its key and partition entries;
-  - `src/deskbrief/store/backend.py`: one prefix entry for that table, beside `events` and `filings`;
+  - `src/deskbrief/schemas.py`: one new table, `futures_contracts`, and its natural key;
+  - `src/deskbrief/store/backend.py`: its `TABLE_LAYER` entry beside `events` and `filings`, and its row in the partition-date table of the module docstring;
+  - `src/deskbrief/store/datasets.py`: its `PARTITION_RULES` entry (the ET date of `ingested_at`, like `events` and `filings`);
+  - `src/deskbrief/store/duck.py`: a `futures_contracts` view in `TABLE_VIEWS`, so `query.py` can read it point-in-time;
+  - the design spec's contract section (§6 layout, §7.2 tables, §7.3 views);
   - `tests/contract/*`;
   - PR title `contract: …`; the body names card T73.
 - Deliverables:
-  - **The table.** `futures_contracts` holds one row per futures instrument per fetch. Its columns are `instrument_id`, `source`, `symbol` (the continuous symbol, e.g. `BZ=F`), `contract` (the dated contract the source says the continuous symbol stands for, e.g. a code like `BZF27`, or null when the source gives none), `observed_at` (UTC), `fetch_id` and `run_id`.
-  - **Not an observation table.** It does not feed `obs_latest`, checks, σ or the Excel workbook, so the observation schemas and the Excel contracts (P-015) are unchanged.
-  - The PR proposes the exact column kinds and the partitioning. It explains why a separate table is better than a new nullable column on `observations`: no change to every observation row, and no change to the Excel table headers.
+  - **The table.** `futures_contracts` has these columns:
+    - `instrument_id`, `source`;
+    - `dataset`: the fetch's dataset, as `events` and `filings` carry it;
+    - `symbol`: the continuous symbol, e.g. `BZ=F`;
+    - `contract`: the dated contract the source says the continuous symbol stands for (a code such as `BZF27`), or null when the source gives none;
+    - `fetch_id`, `run_id`;
+    - `ingested_at`: UTC, the fetch's `RawResponse.responded_at`, as in `events` and `filings`.
+
+    Its natural key is (`instrument_id`, `fetch_id`). It is append-only history, not a replace scope: every run's rows are kept, because T74 needs past codes. It adds no `REPLACE_SCOPE` entry.
+  - **Not an observation table.** It does not feed `obs_latest`, checks, σ or the Excel workbook.
+  - **Why a separate table.** The code is a fact about the fetch, not about a bar. Yahoo `history` stores the last ten days again on every run, so a column on `observations` would stamp today's code on bars of the previous contract.
+  - The PR proposes the exact column kinds.
 - Acceptance:
-  - Contract tests pin the new schema.
-  - The existing contract tests pass unchanged.
-- Changelog: card created from P-027 (T69's roll finding, 2026-11-30).
+  - Contract tests pin the new schema, its partition rule and its view.
+  - The existing contract tests pass unchanged. `REPLACE_SCOPE` is pinned and does not change.
+- Changelog: card created from P-027 (T69's roll finding, 2026-11-30). PR #108 review: Owns widened to the partition rule, the view and the spec; columns fitted to the table writer.
 
 #### T74 — Mark a change across a futures roll as unranked
 - **Depends:** T73 and T68 merged · **Owns:**
-  - `src/deskbrief/sources/yahoo.py`: record the contract code for `kind: future` instruments on every run that fetches them;
-  - `src/deskbrief/query.py`: the roll reason on a change only;
+  - `src/deskbrief/sources/yahoo.py`: a `futures_contract` dataset for `kind: future` instruments, with `table_for` and `parse_table`;
+  - `src/deskbrief/sources/tables.py`: `TableName` gains `futures_contracts`;
+  - `src/deskbrief/pipeline/clean.py`: an append-only table path beside `SCOPED_TABLES` (a `NATURAL_KEYS` entry, buffered and flushed by `PARTITION_RULES`, no replace scope), plus `pipeline/runner.py` only if routing needs it;
+  - `config.yaml`: the new Yahoo dataset entry only;
+  - `src/deskbrief/query.py`: the roll reason on a change only. It reads `futures_contracts` through the `duck` connection (the view T73 adds); the signature of `overnight_changes` and its callers do not change;
   - `docs/sources/yahoo.md`;
-  - tests: `tests/unit/sources/test_yahoo*.py` and a new `tests/unit/test_query_t74.py`.
+  - tests: `tests/unit/sources/test_yahoo*.py`, `tests/unit/pipeline/*` for the new path, a new `tests/unit/test_query_t74.py` and a new `tests/unit/report/test_pairs_t74.py`.
 - Deliverables:
-  - **Probe first.** Confirm which Yahoo field names the dated contract behind a continuous symbol, for example `underlyingSymbol`, and what one extra call per future costs against the Yahoo rate limit. Print codes, statuses and counts only, never prices.
-  - **Record the code.** On every run that fetches a future, write one `futures_contracts` row per future. The raw response keeps the field too.
-  - **Mark rolls.** The contract in force for a daily bar is the latest code recorded on that bar's ET date or earlier, provided it was recorded no more than 5 business days before.
-    - When `ChangeRow.previous` and `ChangeRow.last` fall under two different known codes, set `unranked_reason` to "contract roll".
-    - `chart_header` already prints "not ranked: …", and the related-pair check already skips unranked changes. No dashboard or report file changes.
-    - When either code is unknown, the change stays as it is today. Bars from before T74's first run never have a code.
-  - `docs/sources/yahoo.md` records the method and its limits: no back history, a code is known only from runs that fetched it, and a roll between two runs is caught at the next change that spans it.
+  - **Probe first.** Print codes, statuses and counts only, never prices. Confirm:
+    - which Yahoo field names the dated contract behind a continuous symbol (for example `underlyingSymbol`);
+    - what one extra call per future costs against the Yahoo rate limit;
+    - whether Yahoo has already switched the code when the eod run (17:00 to 18:00 ET) fetches it on a roll day. If it has, the doc says which bar an eod code applies to.
+  - **Record the code.** On the morning and eod jobs only (not intraday, backfill, history or rebuild), Yahoo plans one `futures_contract` request whose `table_for` returns `futures_contracts`. That gives one row per future per run. The raw response keeps the field too.
+  - **Mark rolls.**
+    - **The contract in force.** For a stored value (a daily bar, or a quote), it is the latest non-null `contract` for that instrument that meets three conditions:
+      - its `ingested_at` is no later than the brief's `report_time`;
+      - its ET date is on or before the value's ET date (`et_date(as_of)`);
+      - its ET date is no more than 5 XNYS business days before the value's.
+
+      Rows with a null `contract` are ignored, and weekends and holidays count by the XNYS calendar.
+    - **When to mark.** When `ChangeRow.previous` and `ChangeRow.last` fall under two different known codes, set `unranked_reason` to "contract roll" before `_ranked`, or together with `rankable=False`. `_pair_caveat` reads `rankable`.
+    - **No display changes.** `chart_header` already prints "not ranked: …". No dashboard or report file changes.
+    - **Unknown codes.** When either code is unknown, the change stays as it is today. Bars from before T74's first run never have a code.
+  - **The doc.** `docs/sources/yahoo.md` records the method and its limits: no back history, a code is known only from runs that fetched it, and a roll between two runs is caught at the next change that spans it. It also corrects T69's note that the code would be stored "with the futures rows".
 - Acceptance:
   - Tests on invented fixtures, using invented contract codes:
-    - a change across a code switch is marked, unranked and left out of related pairs;
+    - a change across a code switch is marked, unranked and left out of related pairs (`_pair_caveat`);
     - the same contract on both sides is unchanged;
-    - an unknown code on either side is unchanged;
-    - a non-future is unchanged.
+    - an unknown or null code on either side is unchanged;
+    - a code recorded after `report_time` is ignored;
+    - a non-future is unchanged;
+    - a rebuild or history run plans no `futures_contract` request.
   - No real provider values in fixtures or the PR.
-- Changelog: card created from P-027 (T69's roll finding, 2026-11-30).
+- Changelog: card created from P-027 (T69's roll finding, 2026-11-30). PR #108 review: write path, read path and the point-in-time rule made buildable.
 
 ### Phase 5 — Stretch (only after DoD)
 
