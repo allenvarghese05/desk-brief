@@ -1344,6 +1344,7 @@ Order:
 - **T70** after T69. Both may edit `config.yaml` instrument entries, so the second to merge rebases.
 - **T71** is a probe, run in the week after the 6 Dec 2026 launch. Its code waits for the planner's follow-up ruling and the owner's H12.
 - **T72** waits for H11 and H13, and goes after T69 and T70 in the `config.yaml` instrument entries: it rebases on whichever of them merged last.
+- **T73** (`contract:`) can start any time. **T74** waits for T73 and T68. Both come from P-027.
 
 The Phase 4C to 4E rules still apply: provenance, the synthetic store for screenshots, no `title` attributes, hosted mode never shows tier 1, the flat-CSS checker on every CSS source, tests outside Owns, and no regressions.
 
@@ -1397,7 +1398,14 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
     - a change spanning a roll is marked, unranked and left out of related pairs;
     - an ordinary day is unchanged.
   - No real provider values in fixtures or the PR.
-- Changelog: card created from P-026 (owner walkthrough, 2026-11-29).
+- **Contract rolls moved out (P-027, 2026-11-30).**
+  - T69's live probe printed contract codes and match results only, no prices. It found that Yahoo stitches its continuous futures series without rewriting past bars and with no roll marker, so the stored values carry no roll signal.
+  - The Wed→Fri Brent/WTI breach from the walkthrough was not a roll.
+  - The roll deliverable and its acceptance case move to T73 (contract) and T74. T69 merged as PR #106 with half days and the holiday futures bar only, and `query.py` untouched.
+- Carried from PR #106, for the owner and planner:
+  - **Which feeds failed on Fri 27 Nov.** The owner checks on the Data health page which two feeds failed. If one was a SIP feed, it keeps failing, which is correct.
+  - **The winter eod futures bar.** On winter weekdays the eod run (17:00 to 18:00 ET) now stores that day's futures bar. On the first such run, compare it with the next morning's bar, counts only. If `checks/revision.py` warns, store today's futures bar only on an early-close day (a T69 follow-up card).
+- Changelog: card created from P-026 (owner walkthrough, 2026-11-29). Rolls moved to T73 and T74 by P-027 (2026-11-30).
 
 #### T70 — Cross-asset implied volatility
 - **Depends:** T69 merged (shared `config.yaml` instrument entries) · **Owns:**
@@ -1446,6 +1454,44 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
   - The contract tests pass.
   - The synthetic store shows an invented stock ("Example Corp (EXMP)") under Equities with its Company section.
 - Changelog: card created from P-026.
+
+#### T73 — Contract: record the futures contract behind each continuous series (P-027)
+- **Depends:** none · **Owns:**
+  - `src/deskbrief/schemas.py`: one new table, `futures_contracts`, plus its key and partition entries;
+  - `src/deskbrief/store/backend.py`: one prefix entry for that table, beside `events` and `filings`;
+  - `tests/contract/*`;
+  - PR title `contract: …`; the body names card T73.
+- Deliverables:
+  - **The table.** `futures_contracts` holds one row per futures instrument per fetch. Its columns are `instrument_id`, `source`, `symbol` (the continuous symbol, e.g. `BZ=F`), `contract` (the dated contract the source says the continuous symbol stands for, e.g. a code like `BZF27`, or null when the source gives none), `observed_at` (UTC), `fetch_id` and `run_id`.
+  - **Not an observation table.** It does not feed `obs_latest`, checks, σ or the Excel workbook, so the observation schemas and the Excel contracts (P-015) are unchanged.
+  - The PR proposes the exact column kinds and the partitioning. It explains why a separate table is better than a new nullable column on `observations`: no change to every observation row, and no change to the Excel table headers.
+- Acceptance:
+  - Contract tests pin the new schema.
+  - The existing contract tests pass unchanged.
+- Changelog: card created from P-027 (T69's roll finding, 2026-11-30).
+
+#### T74 — Mark a change across a futures roll as unranked
+- **Depends:** T73 and T68 merged · **Owns:**
+  - `src/deskbrief/sources/yahoo.py`: record the contract code for `kind: future` instruments on every run that fetches them;
+  - `src/deskbrief/query.py`: the roll reason on a change only;
+  - `docs/sources/yahoo.md`;
+  - tests: `tests/unit/sources/test_yahoo*.py` and a new `tests/unit/test_query_t74.py`.
+- Deliverables:
+  - **Probe first.** Confirm which Yahoo field names the dated contract behind a continuous symbol, for example `underlyingSymbol`, and what one extra call per future costs against the Yahoo rate limit. Print codes, statuses and counts only, never prices.
+  - **Record the code.** On every run that fetches a future, write one `futures_contracts` row per future. The raw response keeps the field too.
+  - **Mark rolls.** The contract in force for a daily bar is the latest code recorded on that bar's ET date or earlier, provided it was recorded no more than 5 business days before.
+    - When `ChangeRow.previous` and `ChangeRow.last` fall under two different known codes, set `unranked_reason` to "contract roll".
+    - `chart_header` already prints "not ranked: …", and the related-pair check already skips unranked changes. No dashboard or report file changes.
+    - When either code is unknown, the change stays as it is today. Bars from before T74's first run never have a code.
+  - `docs/sources/yahoo.md` records the method and its limits: no back history, a code is known only from runs that fetched it, and a roll between two runs is caught at the next change that spans it.
+- Acceptance:
+  - Tests on invented fixtures, using invented contract codes:
+    - a change across a code switch is marked, unranked and left out of related pairs;
+    - the same contract on both sides is unchanged;
+    - an unknown code on either side is unchanged;
+    - a non-future is unchanged.
+  - No real provider values in fixtures or the PR.
+- Changelog: card created from P-027 (T69's roll finding, 2026-11-30).
 
 ### Phase 5 — Stretch (only after DoD)
 
