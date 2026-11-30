@@ -23,9 +23,11 @@ model); a failure of one symbol among several is kept in the body and skipped by
 Time semantics (P-006): ``tick`` ``as_of`` = Yahoo's ``regularMarketTime`` (the quote instant);
 ``1d`` ``as_of`` = 00:00 America/New_York on the bar's exchange-local date.
 Volume is not emitted as an observation (shares vs contracts vs zero) but is kept in raw.
-Only final trading-day bars are emitted (see ``_final_bar_filter``). Known limit: futures,
-indices and yields have no calendar here, so a bar dated *today* (exchange-local) is dropped even
-when that session has already ended; it is emitted from the next day's run.
+Only final trading-day bars are emitted (see ``_final_bar_filter``). Known limit: indices and
+yields have no calendar here, so a bar dated *today* (exchange-local) is dropped even when that
+session has already ended; it is emitted from the next day's run. Futures (T69) keep today's bar
+from CME Globex's 17:00 ET halt to its 18:00 ET reopen, and all weekend after a Friday
+(``_future_settled_today``), so a Friday half-day bar is stored by Friday's eod run.
 "All symbols empty" is an error only when a requested symbol expects data that day (US ETFs and
 stocks: an XNYS business day; other kinds: any weekday); see ``YahooSource._expects_data``.
 ``fetch`` turns off yfinance's ``hide_exceptions`` so blocks/rate limits raise instead of
@@ -43,6 +45,7 @@ import math
 import time
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from datetime import time as wall_time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -382,7 +385,34 @@ def _final_bar_filter(kind: str, tz_name: object, now: datetime) -> Callable[[da
     except (KeyError, ValueError):  # unknown tz name in a hand-edited raw file
         zone = ET
     today = now.astimezone(zone).date()
-    return lambda d: d.weekday() < 5 and d < today
+    settled = _future_settled_today(now) if kind == "future" else None
+    return lambda d: d.weekday() < 5 and (d < today or d == settled)
+
+
+#: CME Globex's daily halt and reopen (ET) for the futures in config (ES, CL, BZ, GC; T69)
+FUTURES_HALT_ET = wall_time(17, 0)
+FUTURES_REOPEN_ET = wall_time(18, 0)
+
+
+def _future_settled_today(now: datetime) -> date | None:
+    """Today's ET date if a future's bar dated today is final at ``now``, else None (T69).
+
+    CME Globex halts every weekday at 17:00 ET (earlier on a half day, e.g. the Friday after
+    Thanksgiving) and reopens at 18:00 ET, or on Sunday at 18:00 ET after a Friday. From the
+    halt to the reopen today's bar is final, so the eod run (22:30 UTC: 17:30 ET in winter)
+    stores it instead of waiting for the next run; on a Friday that next run was Monday's, so the
+    half-day bar after Thanksgiving was missing all weekend. After the reopen it is not judged
+    final: Yahoo dates an evening session's bar by its calendar day (the Sunday-evening ``ES=F``
+    bar), so that bar may already hold the next session's trades; the next day's run stores it.
+    Known limit: CME holiday schedules are not modelled, only the weekday halt.
+    """
+    local = now.astimezone(ET)
+    day, clock = local.date(), local.time()
+    if day.weekday() >= 5 or clock < FUTURES_HALT_ET:
+        return None
+    if day.weekday() == 4 or clock < FUTURES_REOPEN_ET:  # Friday: no reopen until Sunday
+        return day
+    return None
 
 
 def _bar_points(
