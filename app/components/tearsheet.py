@@ -33,6 +33,7 @@ from datetime import date, datetime, timedelta
 from html import escape
 from typing import Any
 
+import duckdb
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -42,7 +43,7 @@ from app.components.values import TIER_GLYPH, TIER_NAME, Provenance, value_cell
 
 from deskbrief.checks.anomaly import MIN_MOVES
 from deskbrief.config import Config
-from deskbrief.query import LEVEL_FIELDS
+from deskbrief.query import LEVEL_FIELDS, SeriesKey, ValueRow, series_by_feed, series_key
 from deskbrief.report.model import Row, last_close_sigma, size_text
 from deskbrief.timeutil import et_date, to_et
 
@@ -364,42 +365,96 @@ def _fact(label: str, value: str) -> str:
     return f'<div class="db-fact"><span>{escape(label)}</span><b>{value}</b></div>'
 
 
-def _latest_move(row: Row, bars: pd.DataFrame, window: int, weekly: bool) -> list[tuple[str, str]]:
+def scored_feed(
+    conn: duckdb.DuckDBPyConnection,
+    row: Row,
+    window: int,
+    hidden: frozenset[int],
+    now: datetime,
+) -> tuple[ValueRow, ...]:
+    """The daily series the brief scores ``row``'s move against (P-026, PR #107 review): its
+    baseline's own feed, read exactly as ``BriefModel.from_store`` reads it
+    (``query.series_by_feed`` over ``2 * window`` days, point-in-time at ``now``, hidden tiers
+    left out), never the dashboard's stitched daily bars, which take the highest tier each day
+    and so can mix FRED spot with Yahoo futures, or Stooq with Yahoo. Empty when the brief
+    scores no daily series for it (no change, or an intraday baseline such as an FX pair's New
+    York 17:00 quote)."""
+    ch = row.change
+    if ch is None or ch.previous is None or ch.previous.interval != "1d":
+        return ()
+    key = series_key(ch.previous)
+    rows = series_by_feed(conn, window * 2, now, keys={key}).get(key, ())
+    return tuple(r for r in rows if r.tier not in hidden)
+
+
+@st.cache_data(ttl=data.DATA_CACHE_TTL_SECONDS, show_spinner=False)
+def _feed(
+    _config: Config, where: str, _row: Row, key: SeriesKey, hidden: frozenset[int], ver: str,
+    now: datetime,
+) -> tuple[ValueRow, ...]:  # fmt: skip
+    """:func:`scored_feed` on the shared connection, for the page's own clock ``now`` (the
+    model's report time). ``where``, ``key`` (the baseline's series) and ``ver`` key it too."""
+    with data.shared_connection(_config) as conn:
+        return scored_feed(conn, _row, _config.checks.anomaly.window_days, hidden, now)
+
+
+def brief_feed(
+    config: Config, row: Row, hidden: frozenset[int], now: datetime
+) -> tuple[ValueRow, ...]:
+    """:func:`scored_feed` for the page, cached on the data version."""
+    ch = row.change
+    if ch is None or ch.previous is None or ch.previous.interval != "1d":
+        return ()
+    key = series_key(ch.previous)
+    return _feed(config, _where(config), row, key, hidden, data.data_version(config), now)
+
+
+def _no(why: str) -> str:
+    return f'<span class="db-unavailable">no data<span class="db-sr"> ({escape(why)})</span></span>'
+
+
+def _latest_move(
+    row: Row, feed: tuple[ValueRow, ...], window: int, weekly: bool
+) -> list[tuple[str, str]]:
     """The "Latest move" fact (P-026, T68): the brief's own sigma of the move into the last
-    daily value, ``report.model.last_close_sigma`` (the T20 anomaly score: |move| against the
-    usual size of the ``window`` daily moves before it), printed as size against usual with
-    the two dates it spans, never as a signed figure. A move across a gap is "no data"."""
+    daily value of the series the brief scores (``feed``, :func:`brief_feed`), through
+    ``report.model.last_close_sigma`` (the T20 anomaly score: |move| against the usual size of
+    the ``window`` daily moves before it), printed as size against usual with the two dates
+    it spans, never as a signed figure. For the brief's own window it is the hero's value. A
+    move across a gap is "no data"; so is a market whose move the brief does not score."""
     if weekly:
         note = '<span class="db-unavailable">weekly series: needs daily values</span>'
         return [("Latest move", note)]
-    n_moves = max(len(bars) - 1, 0)
-    if n_moves < MIN_MOVES + 1:
-        return [("Latest move", _need(MIN_MOVES + 2, len(bars)))]
-    last, prev = bars["d"].iloc[-1].date(), bars["d"].iloc[-2].date()
+    if not feed:
+        why = row.sigma_note or "the brief scores no daily series for this market"
+        return [("Latest move", _no(why))]
+    if len(feed) < MIN_MOVES + 2:
+        return [("Latest move", _need(MIN_MOVES + 2, len(feed)))]
+    last, prev = et_date(feed[-1].as_of), et_date(feed[-2].as_of)
     if int(np.busday_count(prev, last)) > GAP_BDAYS:
-        return [
-            ("Latest move", '<span class="db-unavailable">no data<span class="db-sr"> '
-             "(the latest move spans a gap in the data)</span></span>")
-        ]  # fmt: skip
-    closes = bars["close"].astype(float).tolist()
-    z, used = last_close_sigma(closes, str(bars["unit"].iloc[-1]), window)
+        return [("Latest move", _no("the latest move spans a gap in the data"))]
+    z, used = last_close_sigma([r.value for r in feed], feed[-1].unit, window)
     if z is None:
-        why = "too few earlier daily moves, or none of a usual size"
-        no = f'<span class="db-unavailable">no data<span class="db-sr"> ({why})</span></span>'
-        return [("Latest move", no)]
+        return [("Latest move", _no("too few earlier daily moves, or none of a usual size"))]
+    first = et_date(feed[-(used + 2)].as_of) if used + 2 <= len(feed) else et_date(feed[0].as_of)
     what = (
-        f"the brief's sigma of the move into {last.day} {last:%b}: its size against the usual "
-        f"size of the {used} daily moves before it"
+        f"the brief's sigma of the move into {last.day} {last:%b} of {feed[-1].source} "
+        f"{feed[-1].dataset}: its size against the usual size of the {used} daily moves before "
+        "it, on the series the brief scores"
     )
-    p = _bar_prov(bars.iloc[-(used + 2) :], what, flags=_flags(row, latest=False))
+    p = Provenance(
+        feed[-1].source, feed[-1].tier, date_span(first, last), what,
+        flags=_flags(row, latest=False),
+    )  # fmt: skip
     label = f"Latest move, {prev:%a} {prev.day} {prev:%b} to {last:%a} {last.day} {last:%b}"
     return [(label, value_cell(size_text(z), p, compact=True, show_as_of=False))]
 
 
-def risk_html(row: Row, bars: pd.DataFrame, window: int) -> str:
+def risk_html(row: Row, bars: pd.DataFrame, window: int, feed: tuple[ValueRow, ...] = ()) -> str:
     """Realised vol, the latest daily move's size, max drawdown and the 52-week range, as label
     and value rows and a labelled range bar. Volatility and drawdown skip moves across a gap and
-    the card says so. The latest move is sized exactly as the brief sizes a move (P-026):
+    the card says so. The latest move is sized exactly as the brief sizes a move (P-026), on
+    the series the brief scores (``feed``, :func:`brief_feed`; without one it says "no data"):
     ``window`` is ``checks.anomaly.window_days``, and the card says that too."""
     if bars.empty:
         return '<div class="db-empty">No daily history yet.</div>'
@@ -434,7 +489,7 @@ def risk_html(row: Row, bars: pd.DataFrame, window: int) -> str:
         facts.append((vol_label, value_cell(text, p, compact=True, show_as_of=False)))
     else:
         facts.append((vol_label, _need(VOL_DAYS + 1, n + 1)))
-    facts += _latest_move(row, bars, window, weekly)
+    facts += _latest_move(row, feed, window, weekly)
     if mode == "%" and len(bars) >= 2:
         recent = bars[bars["d"] >= bars["d"].iloc[-1] - pd.Timedelta(days=DRAWDOWN_DAYS)]
         dd = 0.0

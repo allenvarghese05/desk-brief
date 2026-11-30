@@ -18,7 +18,7 @@ import pytest
 from streamlit.testing.v1 import AppTest
 from test_home import Run, page
 
-from brief_synth import FRI, MON, MON_0700, THU, World, daily, et, monday_rows, tick
+from brief_synth import FRI, MON, MON_0700, THU, WED, World, daily, et, monday_rows, tick
 from deskbrief.calendars import is_business_day
 from deskbrief.report.model import BriefModel, last_close_sigma, sigma_label, size_text
 
@@ -452,10 +452,56 @@ def test_tearsheet_latest_move_is_the_briefs_sigma_for_the_same_window(tmp_path:
         r = _row_of(m, iid)
         assert r.sigma is not None
         bars = data.build_bars(w.connect(), MON_0700, iid, frozenset())
-        risk = tearsheet.risk_html(r, bars, window)
+        feed = tearsheet.scored_feed(w.connect(), r, window, frozenset(), MON_0700)
+        risk = tearsheet.risk_html(r, bars, window, feed)
         assert "<span>Latest move, Thu 12 Nov to Fri 13 Nov</span>" in risk
         assert f'<span class="db-val">{size_text(r.sigma)}</span>' in risk
         assert "sized as the brief sizes a move" in risk
         assert set(SIGMA.findall(risk)) == {f"{abs(r.sigma):.1f}"}
     closes = [b["value"] for b in official("UST_2Y", 8)]
     assert last_close_sigma(closes, "pct", window) == (_row_of(m, "UST_2Y").sigma, 30)
+
+
+SAT = date(2026, 11, 14)
+SAT_1000 = et(SAT, "10:00")
+FRED_SPOT = {"source": "fred", "dataset": "series", "tier": 3}
+
+
+def test_tearsheet_scores_the_briefs_series_not_the_stitched_bars(tmp_path: Path) -> None:
+    """PR #107 review: WTI has FRED spot (tier 3) beside Yahoo futures history (tier 2). The
+    dashboard's daily bars take the highest tier each day, so they mix spot and futures, with
+    a jump on the day they switch. On a Saturday the hero's move is Thu close to Fri close of
+    the Yahoo series; the tearsheet's latest move is the same window and must print the same
+    sigma, scored on the series the brief scores, not on the stitched bars."""
+    from app.components import data, panels, tearsheet
+
+    futures, spot, v, d, n = [], [], 70.0, date(2026, 9, 1), 0
+    while d <= THU:
+        if is_business_day("XNYS", d):
+            futures.append(daily("WTI", d, round(v, 6), **YH))
+            if d <= WED:  # spot a little below the futures, two days behind
+                spot.append(daily("WTI", d, round(v * 0.97, 6), **FRED_SPOT))
+            v *= 1 + (1 if n % 2 == 0 else -1) * CYCLE[n % 5] * 0.002
+            n += 1
+        d += timedelta(days=1)
+    futures.append(daily("WTI", FRI, round(futures[-1]["value"] * (1 - 8 * 0.002), 6), **YH))
+    w = World(tmp_path)
+    w.observations([*futures, *spot])
+    m = BriefModel.from_store(w.connect(), w.config, SAT, SAT_1000)
+    r = _row_of(m, "WTI")
+    assert r.sigma is not None
+    assert r.change.basis == "Thu close"
+    window = w.config.checks.anomaly.window_days
+    bars = data.build_bars(w.connect(), SAT_1000, "WTI", frozenset())
+    assert set(bars["source"]) == {"yahoo", "fred"}  # the stitched bars mix the two
+    stitched, _ = last_close_sigma(bars["close"].tolist(), "USD", window)
+    assert stitched is not None
+    assert size_text(stitched) != size_text(r.sigma)  # what the tearsheet printed before
+    feed = tearsheet.scored_feed(w.connect(), r, window, frozenset(), SAT_1000)
+    assert {(x.source, x.dataset) for x in feed} == {("yahoo", "history")}
+    hero = panels.chart_header(r, SAT_1000)
+    risk = tearsheet.risk_html(r, bars, window, feed)
+    assert "<span>Latest move, Thu 12 Nov to Fri 13 Nov</span>" in risk
+    assert f"{size_text(r.sigma)} for the move since Thu close (12 Nov)" in hero
+    assert f'<span class="db-val">{size_text(r.sigma)}</span>' in risk
+    assert set(SIGMA.findall(hero)) == set(SIGMA.findall(risk)) == {f"{r.sigma:.1f}"}

@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pytest
@@ -213,14 +214,42 @@ def test_drawdown_does_not_cross_a_gap() -> None:
     assert m.group(1) == "−1.0%"
 
 
+def _feed(bars: pd.DataFrame) -> tuple[Any, ...]:
+    """The bars as the brief's own daily series (``ValueRow``s of one feed, oldest first)."""
+    from deskbrief.query import ValueRow
+    from deskbrief.timeutil import et_to_utc
+
+    return tuple(
+        ValueRow("X", "Test", "equity", "stock", False, None, float(r.close), "USD", "close",
+                 "1d", "yahoo", "history", "X", 2, et_to_utc(r.d.date(), "00:00"), False, False,
+                 "F", "R", et_to_utc(r.d.date(), "00:00"), "1")
+        for r in bars.itertuples()
+    )  # fmt: skip
+
+
 def test_latest_move_right_after_a_gap_is_no_data() -> None:
     from app.components import tearsheet
 
     bars = _gapped(BEFORE[:30], [100.0], GAP_FROM, GAP_TO)
+    html = tearsheet.risk_html(_row(), bars, 30, _feed(bars))
+    latest = html.split("<span>Latest move</span>", 1)[1].split("</div>", 1)[0]
+    assert "no data" in latest
+    assert "spans a gap" in latest
+    assert "σ" not in latest
+
+
+def test_latest_move_without_the_briefs_series_is_no_data() -> None:
+    """PR #107 review: the latest move is scored only on the series the brief scores; with
+    none (no change, or an intraday baseline) it says so instead of scoring the stitched bars."""
+    from app.components import tearsheet
+
+    bars = _bars([100.0, 101.0, 100.5, 102.0] * 10)
     html = tearsheet.risk_html(_row(), bars, 30)
     latest = html.split("<span>Latest move</span>", 1)[1].split("</div>", 1)[0]
     assert "no data" in latest
     assert "σ" not in latest
+    scored = tearsheet.risk_html(_row(), bars, 30, _feed(bars))
+    assert "<span>Latest move, Thu 12 Nov to Fri 13 Nov</span>" in scored
 
 
 def test_date_spans_name_the_year_when_they_cross_one() -> None:

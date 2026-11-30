@@ -487,7 +487,9 @@ def _notes(config: Config, ov: data.Overview, row: Row, hidden: frozenset[int]) 
         with risk, st.container(key="db-risk"):
             bars = data.load_bars(config, iid, hidden)
             window = config.checks.anomaly.window_days
-            _html(st, panels.label("Risk and range") + tearsheet.risk_html(row, bars, window))
+            feed = tearsheet.brief_feed(config, row, hidden, ov.as_of)
+            risk = tearsheet.risk_html(row, bars, window, feed)
+            _html(st, panels.label("Risk and range") + risk)
             with st.container(key="db-links"):
                 if ladder and st.button(
                     "Lineage: source, fetch and raw file", key=f"src-{iid}", type="tertiary",
