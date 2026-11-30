@@ -505,3 +505,85 @@ def test_tearsheet_scores_the_briefs_series_not_the_stitched_bars(tmp_path: Path
     assert f"{size_text(r.sigma)} for the move since Thu close (12 Nov)" in hero
     assert f'<span class="db-val">{size_text(r.sigma)}</span>' in risk
     assert set(SIGMA.findall(hero)) == set(SIGMA.findall(risk)) == {f"{r.sigma:.1f}"}
+
+
+STOOQ = {"source": "stooq", "dataset": "daily", "tier": 3}
+
+
+def _cycle(iid: str, base: float, end: date, kw: dict[str, Any], skip: date | None = None,
+           ) -> list[dict[str, Any]]:  # fmt: skip
+    """Daily closes to ``end`` on the 1-5 step cycle (``skip``: one day left out)."""
+    rows, v, d, n = [], base, date(2026, 9, 1), 0
+    while d <= end:
+        if is_business_day("XNYS", d):
+            if d != skip:
+                rows.append(daily(iid, d, round(v, 6), **kw))
+            v *= 1 + (1 if n % 2 == 0 else -1) * CYCLE[n % 5] * 0.002
+            n += 1
+        d += timedelta(days=1)
+    return rows
+
+
+def test_tearsheet_prints_the_briefs_sigma_when_the_change_joins_two_series(
+    tmp_path: Path,
+) -> None:
+    """PR #107 review round 2: Yahoo and Stooq closes are like-for-like, so on a Saturday
+    the brief can measure Stooq's Friday close against Yahoo's Thursday close (Stooq has no
+    Thursday). The tearsheet's "Thu 12 Nov to Fri 13 Nov" is that window, so it prints the
+    brief's sigma and never rescores one series' own last move."""
+    from app.components import data, panels, tearsheet
+
+    yahoo = _cycle("SPY", 500.0, THU, YH)
+    fri = round(yahoo[-1]["value"] * (1 - 8 * 0.002), 6)
+    yahoo.append(daily("SPY", FRI, fri, unit="USD", **YH))
+    stooq = _cycle("SPY", 500.0, THU, {**STOOQ, "unit": "USD"}, skip=THU)
+    stooq.append(daily("SPY", FRI, round(fri * 1.003, 6), unit="USD", **STOOQ))
+    w = World(tmp_path)
+    w.observations([*yahoo, *stooq])
+    m = BriefModel.from_store(w.connect(), w.config, SAT, SAT_1000)
+    r = _row_of(m, "SPY")
+    assert r.sigma is not None
+    assert r.change is not None
+    assert r.change.previous is not None
+    window = w.config.checks.anomaly.window_days
+    feed = tearsheet.scored_feed(w.connect(), r, window, frozenset(), SAT_1000)
+    own, _ = last_close_sigma([x.value for x in feed], "USD", window)
+    assert own is not None
+    bars = data.build_bars(w.connect(), SAT_1000, "SPY", frozenset())
+    hero = panels.chart_header(r, SAT_1000)
+    risk = tearsheet.risk_html(r, bars, window, feed)
+    assert "<span>Latest move, Thu 12 Nov to Fri 13 Nov</span>" in risk
+    assert f'<span class="db-val">{size_text(r.sigma)}</span>' in risk
+    assert set(SIGMA.findall(hero)) == set(SIGMA.findall(risk)) == {f"{r.sigma:.1f}"}
+    # the joined window: the series' own last move scores differently, and is not printed
+    assert (r.change.last.source, r.change.previous.source) == ("stooq", "yahoo")
+    assert size_text(own) != size_text(r.sigma)
+
+
+def test_latest_move_before_any_new_quote_scores_the_last_values_own_series(
+    tmp_path: Path,
+) -> None:
+    """PR #107 review round 2: at Fri 07:00 SPY's latest value is Thursday's close and there
+    is no move yet. The hero has no sigma; the tearsheet still sizes Wed to Thu on that one
+    series, as the brief would, instead of going blank with a false reason."""
+    from app.components import data, panels, tearsheet
+
+    w = World(tmp_path)
+    w.observations(_cycle("SPY", 500.0, THU, {**YH, "unit": "USD"}))
+    now = et(FRI, "07:00")
+    m = BriefModel.from_store(w.connect(), w.config, FRI, now)
+    r = _row_of(m, "SPY")
+    assert r.change is not None
+    assert r.change.status == "no_move_yet"
+    assert r.sigma is None
+    window = w.config.checks.anomaly.window_days
+    feed = tearsheet.scored_feed(w.connect(), r, window, frozenset(), now)
+    assert {(x.source, x.dataset) for x in feed} == {("yahoo", "history")}
+    z, _ = last_close_sigma([x.value for x in feed], "USD", window)
+    assert z is not None
+    risk = tearsheet.risk_html(r, data.build_bars(w.connect(), now, "SPY", frozenset()),
+                               window, feed)  # fmt: skip
+    assert "<span>Latest move, Wed 11 Nov to Thu 12 Nov</span>" in risk
+    assert f'<span class="db-val">{size_text(z)}</span>' in risk
+    assert "no daily series" not in risk
+    assert "σ" not in panels.chart_header(r, now)

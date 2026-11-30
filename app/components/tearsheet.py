@@ -365,6 +365,35 @@ def _fact(label: str, value: str) -> str:
     return f'<div class="db-fact"><span>{escape(label)}</span><b>{value}</b></div>'
 
 
+def _daily_key(row: Row) -> SeriesKey | None:
+    """The one daily series a latest move may be scored on when the brief has no sigma for
+    it: the last value's own series when it is a daily value (a stock's Thursday close before
+    any newer quote), else the baseline's (a future's previous close under a morning quote).
+    Never the dashboard's stitched daily bars, which take the highest tier each day and so mix
+    FRED spot with Yahoo futures, or Stooq with Yahoo. None when neither is daily (no value,
+    or an FX pair's quote against its New York 17:00 quote)."""
+    ch = row.change
+    if ch is None:
+        return None
+    if ch.last.interval == "1d":
+        return series_key(ch.last)
+    if ch.previous is not None and ch.previous.interval == "1d":
+        return series_key(ch.previous)
+    return None
+
+
+def _daily_move(row: Row) -> bool:
+    """The change is one daily value against another (close to close, official to official):
+    the brief's own window for :func:`_latest_move` to print."""
+    ch = row.change
+    return (
+        ch is not None
+        and ch.previous is not None
+        and ch.last.interval == "1d"
+        and ch.previous.interval == "1d"
+    )
+
+
 def scored_feed(
     conn: duckdb.DuckDBPyConnection,
     row: Row,
@@ -372,17 +401,12 @@ def scored_feed(
     hidden: frozenset[int],
     now: datetime,
 ) -> tuple[ValueRow, ...]:
-    """The daily series the brief scores ``row``'s move against (P-026, PR #107 review): its
-    baseline's own feed, read exactly as ``BriefModel.from_store`` reads it
-    (``query.series_by_feed`` over ``2 * window`` days, point-in-time at ``now``, hidden tiers
-    left out), never the dashboard's stitched daily bars, which take the highest tier each day
-    and so can mix FRED spot with Yahoo futures, or Stooq with Yahoo. Empty when the brief
-    scores no daily series for it (no change, or an intraday baseline such as an FX pair's New
-    York 17:00 quote)."""
-    ch = row.change
-    if ch is None or ch.previous is None or ch.previous.interval != "1d":
+    """The daily series of :func:`_daily_key`, read as ``BriefModel.from_store`` reads a
+    series (``query.series_by_feed`` over ``2 * window`` days, point-in-time at ``now``, hidden
+    tiers left out). Empty when there is none."""
+    key = _daily_key(row)
+    if key is None:
         return ()
-    key = series_key(ch.previous)
     rows = series_by_feed(conn, window * 2, now, keys={key}).get(key, ())
     return tuple(r for r in rows if r.tier not in hidden)
 
@@ -393,7 +417,7 @@ def _feed(
     now: datetime,
 ) -> tuple[ValueRow, ...]:  # fmt: skip
     """:func:`scored_feed` on the shared connection, for the page's own clock ``now`` (the
-    model's report time). ``where``, ``key`` (the baseline's series) and ``ver`` key it too."""
+    model's report time). ``where``, ``key`` (the series) and ``ver`` key it too."""
     with data.shared_connection(_config) as conn:
         return scored_feed(conn, _row, _config.checks.anomaly.window_days, hidden, now)
 
@@ -402,10 +426,9 @@ def brief_feed(
     config: Config, row: Row, hidden: frozenset[int], now: datetime
 ) -> tuple[ValueRow, ...]:
     """:func:`scored_feed` for the page, cached on the data version."""
-    ch = row.change
-    if ch is None or ch.previous is None or ch.previous.interval != "1d":
+    key = _daily_key(row)
+    if key is None:
         return ()
-    key = series_key(ch.previous)
     return _feed(config, _where(config), row, key, hidden, data.data_version(config), now)
 
 
@@ -413,20 +436,48 @@ def _no(why: str) -> str:
     return f'<span class="db-unavailable">no data<span class="db-sr"> ({escape(why)})</span></span>'
 
 
+def _span_label(prev: date, last: date) -> str:
+    return f"Latest move, {prev:%a} {prev.day} {prev:%b} to {last:%a} {last.day} {last:%b}"
+
+
 def _latest_move(
     row: Row, feed: tuple[ValueRow, ...], window: int, weekly: bool
 ) -> list[tuple[str, str]]:
-    """The "Latest move" fact (P-026, T68): the brief's own sigma of the move into the last
-    daily value of the series the brief scores (``feed``, :func:`brief_feed`), through
-    ``report.model.last_close_sigma`` (the T20 anomaly score: |move| against the usual size of
-    the ``window`` daily moves before it), printed as size against usual with the two dates
-    it spans, never as a signed figure. For the brief's own window it is the hero's value. A
-    move across a gap is "no data"; so is a market whose move the brief does not score."""
+    """The "Latest move" fact (P-026, T68, PR #107 review), printed as size against usual with
+    the two dates it spans, never as a signed figure. One rule, so it can never disagree with
+    the hero:
+
+    * the brief has a sigma for a daily change (close to close): that sigma, ``Row.sigma``,
+      with the change's own dates and sources. The brief's window may join two like-for-like
+      series (``query.like_for_like``: Stooq's Friday close against Yahoo's Thursday close), so
+      the tearsheet never rescores it;
+    * otherwise the brief's scoring (``report.model.last_close_sigma``: |move| against the
+      usual size of the ``window`` daily moves before it) on the last move of one daily series,
+      ``feed`` (:func:`brief_feed`); there is no hero sigma for it to contradict.
+
+    A separately scored move across a gap is "no data", and every "no data" says why."""
     if weekly:
         note = '<span class="db-unavailable">weekly series: needs daily values</span>'
         return [("Latest move", note)]
+    ch = row.change
+    if row.sigma is not None and ch is not None and ch.previous is not None and _daily_move(row):
+        prev, last = et_date(ch.previous.as_of), et_date(ch.last.as_of)
+        what = (
+            f"the brief's sigma of this move ({ch.previous.source} {ch.previous.dataset} to "
+            f"{ch.last.source} {ch.last.dataset}): its size against the usual size of the "
+            f"daily moves of {ch.previous.source} {ch.previous.dataset} before it"
+        )
+        p = Provenance(
+            ch.last.source, ch.last.tier, date_span(prev, last), what,
+            flags=_flags(row, latest=True),
+        )  # fmt: skip
+        return [(_span_label(prev, last), value_cell(size_text(row.sigma), p, compact=True,
+                                                     show_as_of=False))]  # fmt: skip
     if not feed:
-        why = row.sigma_note or "the brief scores no daily series for this market"
+        if ch is None:
+            why = "no value stored yet"
+        else:
+            why = row.sigma_note or "no daily values of its own series"
         return [("Latest move", _no(why))]
     if len(feed) < MIN_MOVES + 2:
         return [("Latest move", _need(MIN_MOVES + 2, len(feed)))]
@@ -438,16 +489,16 @@ def _latest_move(
         return [("Latest move", _no("too few earlier daily moves, or none of a usual size"))]
     first = et_date(feed[-(used + 2)].as_of) if used + 2 <= len(feed) else et_date(feed[0].as_of)
     what = (
-        f"the brief's sigma of the move into {last.day} {last:%b} of {feed[-1].source} "
+        f"the brief's scoring of the move into {last.day} {last:%b} of {feed[-1].source} "
         f"{feed[-1].dataset}: its size against the usual size of the {used} daily moves before "
-        "it, on the series the brief scores"
+        "it, on that one series"
     )
     p = Provenance(
         feed[-1].source, feed[-1].tier, date_span(first, last), what,
         flags=_flags(row, latest=False),
     )  # fmt: skip
-    label = f"Latest move, {prev:%a} {prev.day} {prev:%b} to {last:%a} {last.day} {last:%b}"
-    return [(label, value_cell(size_text(z), p, compact=True, show_as_of=False))]
+    return [(_span_label(prev, last), value_cell(size_text(z), p, compact=True,
+                                                 show_as_of=False))]  # fmt: skip
 
 
 def risk_html(row: Row, bars: pd.DataFrame, window: int, feed: tuple[ValueRow, ...] = ()) -> str:
@@ -513,7 +564,7 @@ def risk_html(row: Row, bars: pd.DataFrame, window: int, feed: tuple[ValueRow, .
     if any(k.startswith("Latest move, ") for k, _ in facts):
         note += (
             '<div class="db-note">Latest move is sized as the brief sizes a move: σ against '
-            f"the usual size of the {window} daily moves before it, so larger or smaller than "
+            f"the usual size of up to {window} daily moves before it, so larger or smaller than "
             "usual, never up or down.</div>"
         )
     return f'<div class="db-facts">{body}</div>{note}{range_html(row, bars)}'
