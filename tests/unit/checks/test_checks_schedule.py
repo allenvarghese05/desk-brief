@@ -202,7 +202,9 @@ def test_minute_completeness_full_session(store, config, bars, status) -> None: 
 
 
 @pytest.mark.parametrize(
-    ("bars", "status"), [(210, S.PASS), (200, S.WARN), (199, S.FAIL), (390, S.PASS)]
+    ("bars", "status"),
+    # T69: below 95% with some bars is a thin half day, so warn; no bar at all still fails
+    [(210, S.PASS), (200, S.WARN), (199, S.WARN), (1, S.WARN), (0, S.FAIL), (390, S.PASS)],
 )
 def test_minute_completeness_honours_early_close(store, config, bars, status) -> None:  # type: ignore[no-untyped-def]
     day = date(2026, 11, 27)  # day after Thanksgiving: closes 13:00 ET = 210 minutes
