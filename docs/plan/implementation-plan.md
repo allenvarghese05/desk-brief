@@ -1335,35 +1335,38 @@ Owner decisions the cards wait for (P-024 open questions): an earnings-date sour
   - Screenshots at 1500 and 390 px.
 - Changelog: card created from P-024.
 
-### Phase 4F — Walkthrough fixes, desk volatility, 23/5 trading and the owner's names (ruling P-026, 2026-11-29)
+### Phase 4F — Walkthrough fixes, cross-asset volatility, 23/5 trading and the owner's names (ruling P-026, 2026-11-29)
 
-The owner walked the live dashboard locally on 2026-11-29 (the Sunday after Thanksgiving) and approved planning what it found, plus three additions for the target client. The client trades macro across assets, picks single stocks, and uses index and gold options heavily. P-026 records why. No real figure from that walkthrough appears in these cards. Implementers confirm causes on the stored data by asking the owner to run `deskbrief diagnose changes --no-values` or the dashboard, since agents cannot read the production store.
+The owner walked the live dashboard locally on 2026-11-29 (the Sunday after Thanksgiving) and approved planning what it found, plus three additions for a discretionary macro desk that also picks single stocks. P-026 records why. No real figure from that walkthrough appears in these cards. Implementers confirm causes on the stored data by asking the owner to run `deskbrief diagnose changes --no-values` or the dashboard, since agents cannot read the production store.
 
 Order:
 - **T68** and **T69** side by side. T68 is dashboard and report text only, and T69 is checks and sources only.
 - **T70** after T69. Both may edit `config.yaml` instrument entries, so the second to merge rebases.
 - **T71** is a probe, run in the week after the 6 Dec 2026 launch. Its code waits for the planner's follow-up ruling and the owner's H12.
-- **T72** waits for H11 and H13.
+- **T72** waits for H11 and H13, and goes after T69 and T70 in the `config.yaml` instrument entries: it rebases on whichever of them merged last.
 
 The Phase 4C to 4E rules still apply: provenance, the synthetic store for screenshots, no `title` attributes, hosted mode never shows tier 1, the flat-CSS checker on every CSS source, tests outside Owns, and no regressions.
 
-#### T68 — One σ per change, one check count
+#### T68 — One σ per change, labelled as size; one check count
 - **Depends:** T67 merged · **Owns:**
   - `app/components/panels.py` (`chart_header` and the strip and watchlist σ cells);
   - `app/components/tearsheet.py` (the Risk and range "Latest move");
-  - `src/deskbrief/report/model.py` (the "n/m checks pass" summary only);
+  - `src/deskbrief/report/model.py` (`Row.sigma`, the mover text, the σ wording the writers print, and the "n/m checks pass" summary; not the scoring maths in `_scores`);
+  - `src/deskbrief/report/html.py` and `src/deskbrief/report/templates/brief.html.j2` (the σ label only);
   - `app/pages/4_Data_health.py` (the headline tiles only);
   - `tests/unit/app/*` and `tests/unit/report/*` for these.
 - Deliverables:
-  - **Every σ sits next to the change it measures and names its window.**
-    - The walkthrough found the hero pill printing "1D · Fri vs Wed close" with a σ from T61's new-since-brief score, which measures a different change.
-    - It found a positive change beside a negative σ, and a pill σ that differs from the Risk panel's "Latest move" for the same market.
-    - Fix: the pill's σ is the σ of the change it prints. The new-since-brief score, where it is shown (watchlist, strip ranking), is labelled "since the … brief". The Risk panel's σ names its window ("last daily close").
-  - **One definition of the check count.** Home's header ("n/m checks pass (x fail, y warn)") and Data health's Failing, Warnings and Passing tiles count the same thing, the results of the latest run, through one function, and they agree.
+  - **What σ is (P-026).** The brief's σ is the T20 anomaly score: the size of the move, |move|, against the usual size of a daily move (`report/model.py` `_scores`, `checks/anomaly.py` `daily_moves`). It is unsigned in meaning: a negative σ is a move smaller than usual, not a fall. The scoring stays as it is, because ranking, `z_warn` and the email use it.
+  - **Every σ shown is labelled as size, names its window, and agrees with every other σ for that window.**
+    - The walkthrough found the hero pill printing "1D · Fri vs Wed close" beside the since-brief score, which measures a different change. It found a positive change next to a negative σ, which reads as a contradiction. And the Risk panel's "Latest move" σ, computed separately, differed for the same market.
+    - Fix: σ is printed as size against usual ("0.3σ vs usual size", or "smaller than usual" below zero; the implementer proposes the exact wording in the PR) and never next to a change from another window without naming its own window ("since the Fri 06:20 brief").
+    - The Risk panel's "Latest move" uses the same scoring function on the last daily close and says so.
+    - The email prints the same label, since its writers read the wording from `model.py`.
+  - **One definition of the check count.** Home's header ("n/m checks pass (x fail, y warn)") and Data health's Failing, Warnings and Passing tiles count the same results of the latest run, through `query.health_summary` (`query.py`). Today Data health counts raw DQ rows, including cross-check copies, so the two differ. T68 calls `health_summary` and does not edit `query.py`, which T69 owns in parallel; if `health_summary` itself needs a change, the implementer stops and asks the planner.
 - Acceptance:
-  - A test shows that, for one market and one window, every σ on the page has the same value, and its sign matches the change's sign.
-  - A test shows the since-brief σ is always labelled with the brief it is measured from.
-  - A test shows Home's count and Data health's tiles agree on a synthetic run with fails, warns and passes.
+  - A test shows that, for one market and one window, every σ on the page and in the email has the same value.
+  - A test shows every σ carries its window, and that a σ below zero is never shown next to a change in a way that reads as a direction (the label test pins the wording).
+  - A test shows Home's count and Data health's tiles agree on a synthetic run with fails, warns, passes and cross-check copies.
   - Screenshots at 1500 and 390 px on the synthetic store.
 - Changelog: card created from P-026 (owner walkthrough, 2026-11-29).
 
@@ -1372,7 +1375,6 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
   - `src/deskbrief/checks/completeness.py`;
   - `src/deskbrief/sources/yahoo.py` (futures `history` only);
   - `src/deskbrief/query.py` (a roll caveat on a change only);
-  - `config.yaml` (futures instrument entries only, if roll metadata is needed);
   - `docs/sources/yahoo.md`;
   - `tests/unit/checks/*`, `tests/unit/sources/test_yahoo*.py` and `tests/unit/test_query*.py` for these.
 - Deliverables:
@@ -1382,8 +1384,9 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
   - **Futures daily bars across a holiday.** After Thanksgiving the stored Yahoo daily history for equity futures ended at the Wednesday close, while the quote and single stocks' history reached Friday. Find out why the Friday half-day bar is missing and store it, or have the chart's footer say why the series stops.
   - **Contract rolls.** Over the same days Brent's move and WTI's differed by more than their related-pair limit, which looks like Yahoo's continuous `BZ=F` rolling to the next contract.
     - Confirm the cause on the stored data.
-    - If it is a roll, a change across a roll carries a "roll" caveat (like "check"). It is not ranked, and it is not used in a related-pair check.
-    - `docs/sources/yahoo.md` records how a roll is detected (a contract field Yahoo returns, or an expiry calendar kept in config) and its limits.
+    - If it is a roll, a change across a roll gets `ChangeRow.unranked_reason` ("contract roll"). `chart_header` already prints "not ranked: …" and the related-pair check already skips unranked changes, so no new marker is needed in `panels.py` (T68's).
+    - Detect the roll from data Yahoo returns (for example the quote's underlying contract symbol). `docs/sources/yahoo.md` records how, and its limits.
+    - If detection needs roll or expiry metadata in `config.yaml`, stop: `Instrument` rejects unknown fields (`config.py`, a contract file). The planner then writes a `contract:` card that lands before T69.
 - Acceptance:
   - Tests on invented fixtures:
     - an early-close day with a short, thin session warns and does not fail;
@@ -1394,15 +1397,15 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
   - No real provider values in fixtures or the PR.
 - Changelog: card created from P-026 (owner walkthrough, 2026-11-29).
 
-#### T70 — Volatility on the assets the desk holds
+#### T70 — Cross-asset implied volatility
 - **Depends:** T69 merged (shared `config.yaml` instrument entries) · **Owns:**
   - `src/deskbrief/sources/cboe.py` (`SYMBOL_SPECS` only) and `docs/sources/cboe.md`;
   - `config.yaml` (new Cboe instrument entries and their groups);
-  - `app/components/macro.py` (one new panel) and its tests.
+  - `app/components/macro.py` (one new panel), `app/pages/2_Macro.py` (the one `_panel(...)` call that places it), and their tests.
 - Deliverables:
   - **Probe first.** Record in `docs/sources/cboe.md` whether Cboe's daily-prices CSV serves `OVX` (oil ETF implied vol) and `VVIX` (vol of VIX): status, columns, first and last date. If an agent cannot reach Cboe, the owner runs the probe. A symbol that fails the probe is left out.
   - **Store** the symbols that pass, as tier-3 official closes like GVZ and SKEW (T47), with Yahoo tier-2 quotes where Yahoo carries them.
-  - **One panel on Macro, "Volatility on the assets".** It shows:
+  - **One panel on Macro, "Implied volatility across assets".** It shows:
     - VIX beside the S&P, GVZ beside gold, OVX beside oil;
     - VVIX and SKEW.
 
