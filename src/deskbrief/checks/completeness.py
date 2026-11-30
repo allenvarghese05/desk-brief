@@ -15,11 +15,14 @@
   holiday delays the release, ``skip``, the same reasons freshness gives.
 * Alpaca minute bars need >= 95% of the session's minutes on the last finished XNYS session
   (early closes use their shorter session): 100% pass, [95%, 100%) warn, below fail. On an XNYS
-  early close a feed below 95% that has at least one bar is ``warn``, not ``fail`` (T69, P-026):
-  the expected count is right (the shorter session), but Alpaca sends a 1m bar only for a minute
-  with a trade, and on a thin half day the free plan's single-exchange IEX feed leaves minutes
-  empty (Fri 27 Nov 2026: two feeds failed, one warned). ``details.reason`` says so. A feed with
-  no bar at all still fails (nothing was fetched), and a full day below 95% still fails. Only the
+  early close an **IEX** feed (``iex_bars_1m``) below 95% that has at least one bar is ``warn``,
+  not ``fail`` (T69, P-026): the expected count is right (the shorter session), but Alpaca sends
+  a 1m bar only for a minute with a trade, and on a thin half day the free plan's
+  single-exchange IEX feed leaves minutes empty (Fri 27 Nov 2026: two feeds failed, one warned).
+  ``details.reason`` says so. A SIP feed (``sip_bars_1m``, every venue) trades nearly every minute
+  even on a half day for these liquid ETFs, so a SIP shortfall still fails (a truncated fetch). An
+  IEX feed with no bar at all still fails (nothing was fetched), and a full day below 95% still
+  fails. Only the
   bar feeds the Alpaca plan fetches (``crosschecks.iex_vs_sip.symbols``, see
   ``sources.alpaca.bar_symbols``) are judged; the other configured ``sip_bars_1m`` feeds are
   ``skip`` (T25c: they failed on every run although nothing ever fetches them).
@@ -64,7 +67,10 @@ MINUTE_DATASETS: frozenset[tuple[str, str]] = frozenset(
     {("alpaca", "iex_bars_1m"), ("alpaca", "sip_bars_1m")}
 )
 MIN_MINUTE_RATIO = 0.95
-#: why an early-close feed below ``MIN_MINUTE_RATIO`` warns instead of failing (T69)
+#: the one minute dataset whose early-close shortfall is thin trading, not a gap (T69): IEX is a
+#: single exchange; SIP consolidates every venue
+THIN_TAPE_DATASET = "iex_bars_1m"
+#: why an early-close IEX feed below ``MIN_MINUTE_RATIO`` warns instead of failing (T69)
 THIN_EARLY_CLOSE = "early close: thin trading leaves minutes without a bar"
 #: skip reason for configured bar feeds the Alpaca plan never fetches (``bar_symbols``)
 NOT_PLANNED = "not fetched: Alpaca bars cover crosschecks.iex_vs_sip.symbols only"
@@ -242,7 +248,7 @@ class CompletenessCheck:
                 status = DQStatus.PASS
             elif ratio >= MIN_MINUTE_RATIO:
                 status = DQStatus.WARN
-            elif early and n > 0:
+            elif early and n > 0 and feed.dataset == THIN_TAPE_DATASET:
                 status, extra = DQStatus.WARN, {"reason": THIN_EARLY_CLOSE}
             else:
                 status = DQStatus.FAIL

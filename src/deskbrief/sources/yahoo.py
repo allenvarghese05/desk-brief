@@ -372,6 +372,8 @@ def _final_bar_filter(kind: str, tz_name: object, now: datetime) -> Callable[[da
     and the session has closed (early closes honoured). Everything else (futures, indices,
     yields, other exchanges) has no calendar here: drop Saturday/Sunday bars, and drop any bar
     dated today or later in the exchange's own timezone (the session may still be running).
+    Exception (T69): a ``future``'s bar dated today (ET) is kept while CME Globex is halted, from
+    17:00 to 18:00 ET and all weekend after a Friday (:func:`_future_settled_today`).
     """
     if kind in ("etf", "stock"):
 

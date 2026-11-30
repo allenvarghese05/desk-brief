@@ -2,7 +2,7 @@
 
 On Fri 27 Nov 2026 (13:00 ET close) the expected count was right, 210 minutes, but the free
 plan's IEX feed sends a bar only for a minute with a trade, and a thin half day left minutes
-empty. A short, thin session warns; a full day below the limit still fails.
+empty. A short, thin IEX session warns; a SIP shortfall and a full day below the limit still fail.
 
 SYNTHETIC FIXTURE: every observation is made up.
 """
@@ -97,4 +97,15 @@ def test_full_day_below_the_limit_still_fails(store, config, minutes, status) ->
     assert r.status is status
     assert r.details["expected_bars"] == 390
     assert r.details["early_close"] is False
+    assert "reason" not in r.details
+
+
+@pytest.mark.parametrize("minutes", [list(range(100)), list(range(0, 210, 3))])
+def test_sip_feed_on_a_half_day_below_the_limit_still_fails(store, config, minutes) -> None:  # type: ignore[no-untyped-def]
+    """SIP consolidates every venue, so a short SIP session is a truncated fetch, not a thin tape:
+    100 of 210 bars (or every third minute) still fails, with no thin-trading reason."""
+    write_obs(store, config, thin_rows(HALF_DAY, "SPY", "sip_bars_1m", minutes))
+    r = judge(store, config, HALF_DAY, "SPY", "sip_bars_1m")
+    assert r.status is S.FAIL
+    assert r.details["early_close"] is True
     assert "reason" not in r.details
