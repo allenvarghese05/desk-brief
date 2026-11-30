@@ -1337,7 +1337,7 @@ Owner decisions the cards wait for (P-024 open questions): an earnings-date sour
 
 ### Phase 4F — Walkthrough fixes, cross-asset volatility, 23/5 trading and the owner's names (ruling P-026, 2026-11-29)
 
-The owner walked the live dashboard locally on 2026-11-29 (the Sunday after Thanksgiving) and approved planning what it found, plus three additions for a discretionary macro desk that also picks single stocks. P-026 records why. No real figure from that walkthrough appears in these cards. Implementers confirm causes on the stored data by asking the owner to run `deskbrief diagnose changes --no-values` or the dashboard, since agents cannot read the production store.
+The owner walked the live dashboard locally on 2026-11-29 (the Sunday after Thanksgiving) and approved planning what it found, plus three additions for a macro desk. P-026 records why. No real figure from that walkthrough appears in these cards. Implementers confirm causes on the stored data by asking the owner to run `deskbrief diagnose changes --no-values` or the dashboard, since agents cannot read the production store.
 
 Order:
 - **T68** and **T69** side by side. T68 is dashboard and report text only, and T69 is checks and sources only.
@@ -1353,15 +1353,17 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
   - `app/components/tearsheet.py` (the Risk and range "Latest move");
   - `src/deskbrief/report/model.py` (`Row.sigma`, the mover text, the σ wording the writers print, and the "n/m checks pass" summary; not the scoring maths in `_scores`);
   - `src/deskbrief/report/html.py` and `src/deskbrief/report/templates/brief.html.j2` (the σ label only);
+  - `src/deskbrief/report/note.py` (the σ wording of the templated note only: the "nσ" figure and the "a … day" sentence);
+  - `app/views/markets.py` (the watchlist's "σ vs last N moves" label and its σ column header only);
   - `app/pages/4_Data_health.py` (the headline tiles only);
-  - `tests/unit/app/*` and `tests/unit/report/*` for these.
+  - the tests for these files: `tests/unit/app/{test_pages.py,test_home.py,test_home_t62.py,test_tearsheet.py,test_components.py}` and `tests/unit/report/*` (not `tests/unit/app/test_macro.py`, which T70 owns).
 - Deliverables:
   - **What σ is (P-026).** The brief's σ is the T20 anomaly score: the size of the move, |move|, against the usual size of a daily move (`report/model.py` `_scores`, `checks/anomaly.py` `daily_moves`). It is unsigned in meaning: a negative σ is a move smaller than usual, not a fall. The scoring stays as it is, because ranking, `z_warn` and the email use it.
   - **Every σ shown is labelled as size, names its window, and agrees with every other σ for that window.**
     - The walkthrough found the hero pill printing "1D · Fri vs Wed close" beside the since-brief score, which measures a different change. It found a positive change next to a negative σ, which reads as a contradiction. And the Risk panel's "Latest move" σ, computed separately, differed for the same market.
-    - Fix: σ is printed as size against usual ("0.3σ vs usual size", or "smaller than usual" below zero; the implementer proposes the exact wording in the PR) and never next to a change from another window without naming its own window ("since the Fri 06:20 brief").
+    - Fix: σ is printed as size against usual ("1.0σ vs usual size", an invented value, or "smaller than usual" below zero; the implementer proposes the exact wording in the PR) and never next to a change from another window without naming its own window ("since the Fri 06:20 brief").
     - The Risk panel's "Latest move" uses the same scoring function on the last daily close and says so.
-    - The email prints the same label, since its writers read the wording from `model.py`.
+    - The email and the templated note print the same label and window.
   - **One definition of the check count.** Home's header ("n/m checks pass (x fail, y warn)") and Data health's Failing, Warnings and Passing tiles count the same results of the latest run, through `query.health_summary` (`query.py`). Today Data health counts raw DQ rows, including cross-check copies, so the two differ. T68 calls `health_summary` and does not edit `query.py`, which T69 owns in parallel; if `health_summary` itself needs a change, the implementer stops and asks the planner.
 - Acceptance:
   - A test shows that, for one market and one window, every σ on the page and in the email has the same value.
@@ -1379,14 +1381,14 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
   - `tests/unit/checks/*`, `tests/unit/sources/test_yahoo*.py` and `tests/unit/test_query*.py` for these.
 - Deliverables:
   - **Half-day completeness.** On Fri 27 Nov 2026 (an early close) two Alpaca minute feeds failed completeness and one warned.
-    - `_early` in `completeness.py` treats only `SIFMA_US` schedules as early closes. Find out whether the expected bar count used the short session, and whether thin IEX trading left minutes empty.
+    - The minute-bar ratio rule is `_minutes` in `completeness.py`, which already shortens the expected session on an early close; `_early` (the missing-feed rule) warns only for `SIFMA_US` schedules. Find out whether the expected count was right and thin IEX trading left minutes empty.
     - Fix the cause. If it is thin trading, an early-close day warns rather than fails, as `SIFMA_US` already does.
-  - **Futures daily bars across a holiday.** After Thanksgiving the stored Yahoo daily history for equity futures ended at the Wednesday close, while the quote and single stocks' history reached Friday. Find out why the Friday half-day bar is missing and store it, or have the chart's footer say why the series stops.
+  - **Futures daily bars across a holiday.** After Thanksgiving the stored Yahoo daily history for equity futures ended at the Wednesday close, while the quote and single stocks' history reached Friday. Find out why the Friday half-day bar is missing and store it. If it cannot be stored from Yahoo's history, stop and ask the planner (a footer note would edit T68's files).
   - **Contract rolls.** Over the same days Brent's move and WTI's differed by more than their related-pair limit, which looks like Yahoo's continuous `BZ=F` rolling to the next contract.
     - Confirm the cause on the stored data.
     - If it is a roll, a change across a roll gets `ChangeRow.unranked_reason` ("contract roll"). `chart_header` already prints "not ranked: …" and the related-pair check already skips unranked changes, so no new marker is needed in `panels.py` (T68's).
-    - Detect the roll from data Yahoo returns (for example the quote's underlying contract symbol). `docs/sources/yahoo.md` records how, and its limits.
-    - If detection needs roll or expiry metadata in `config.yaml`, stop: `Instrument` rejects unknown fields (`config.py`, a contract file). The planner then writes a `contract:` card that lands before T69.
+    - Detect the roll from what is already stored (for example the futures daily closes against the quote, or a gap the official tier-3 series does not show). `docs/sources/yahoo.md` records how, and its limits.
+    - If detection needs anything beyond the stored values (a new stored field, a change to Yahoo's quote path, or roll or expiry metadata in `config.yaml`, which `Instrument`'s `extra="forbid"` in `config.py` rejects), stop and ask. The planner then writes a `contract:` card that lands before T69.
 - Acceptance:
   - Tests on invented fixtures:
     - an early-close day with a short, thin session warns and does not fail;
@@ -1435,14 +1437,14 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
 
 #### T72 — The owner's names
 - **Depends:** H11 (EDGAR on) and H13 (the owner's list) · **Owns:**
-  - `config.yaml` (a new `filings:` section with `companies`, instrument entries for the chosen stocks with their Alpaca and Yahoo feeds, and a watchlist group for them).
+  - `config.yaml` (a new `filings:` section with `companies`, instrument entries for the chosen stocks with their Alpaca and Yahoo feeds, and the Equities comment at the top of `instruments:`).
 - Deliverables:
-  - The chosen stocks get prices, the Company section (T67) and filings (T65), in a watchlist group whose label the owner chooses.
-  - Per P-026 the repo never states why a name is listed, or for whom.
+  - The chosen stocks get prices, the Company section (T67) and filings (T65). They show under the watchlist's Equities section; watchlist sections are fixed by asset class (`SECTIONS` in `report/model.py`), and a section of their own would be a separate card.
+  - Per P-026 the repo never states why a name is listed, or for whom. The Equities comment in `config.yaml` ("ETFs and portfolio stocks") is reworded to "ETFs and single stocks".
 - Acceptance:
   - `python -m deskbrief.config` validates.
   - The contract tests pass.
-  - The synthetic store shows the group and a Company section for one invented stock ("Example Corp (EXMP)").
+  - The synthetic store shows an invented stock ("Example Corp (EXMP)") under Equities with its Company section.
 - Changelog: card created from P-026.
 
 ### Phase 5 — Stretch (only after DoD)
