@@ -390,6 +390,7 @@ deskbrief-data/
   derived/scorecard_daily/date={…}.parquet          # overwritten per day
   derived/events/date={ingested ET date}/run={run_id}.parquet    # P-024: Today's calendar
   derived/filings/date={ingested ET date}/run={run_id}.parquet   # P-024: SEC EDGAR facts
+  derived/futures_contracts/date={ingested ET date}/run={run_id}.parquet  # P-027: contract per fetch
   serving/latest_snapshot.parquet  serving/health.json  serving/scorecard_30d.parquet
   serving/crosschecks_7d.parquet   serving/series_30d.parquet  serving/runs_14d.parquet
   reports/date={YYYY-MM-DD}/v{n}/brief.html|brief.xlsx|brief.xlsm|model.json
@@ -473,13 +474,17 @@ erDiagram
 
 `instrument_id, cik (10 digits), accession (0000000000-00-000000), seq, row_kind (filing|insider_trade|holder_change), form (10-K, 10-K/A, 10-Q, 10-Q/A, 4, 4/A, 13F-HR, 13F-HR/A), filed_date, period (period of report; 13F as-of quarter end), url (EDGAR), party (Form 4 owner or 13F filer), party_cik, party_role, trade_date, trade_code (Form 4 code), side (buy|sell|other), shares (shares; ≥ 0), shares_change (13F, vs previous quarter; may be negative), price (USD per share; ≥ 0), value_usd (USD; ≥ 0), plan_10b5_1 (true only when the Form 4 row says so), details_json, amends_accession (an /A filing: the accession it amends), source (edgar), dataset, fetch_id, run_id, ingested_at`
 
+**futures_contracts** (derived, P-027) — key `(instrument_id, fetch_id)`: one row per continuous future per fetch, recording which dated contract the source says the continuous symbol stood for. Not an observation table: it does not feed `obs_latest`, checks, σ or the Excel workbook. **Append-only history**, not a replace scope (no `REPLACE_SCOPE` entry, no `current_rows` rule): every run's rows are kept, because a past code cannot be fetched again and readers judge the contract in force point-in-time from `ingested_at` (T74). It is a separate table, not an `observations` column, because the code is a fact about the fetch, not about a bar: Yahoo `history` stores the last ten days again on every run, so a column would stamp today's code on bars of the previous contract. It lives under `derived/`, not `clean/`, because a rebuild writes a new `clean/` version of observations only and would lose the code history.
+
+`instrument_id, source, dataset (the fetch's dataset), symbol (the continuous symbol), contract (the dated contract code the source gives; null when it gives none, never an empty string), fetch_id, run_id, ingested_at (UTC, the fetch's responded_at)`
+
 **reports** (in runs + `model.json`) — `report_date, version, run_id, html_key, xlsx_key, xlsm_key, email_status, recipients_count, sent_at`
 
 **holdings / positions** (P4) — `holdings.csv: account, instrument_id, quantity, cost_basis, currency` (HYPOTHETICAL); `broker_statement.csv` same shape; `positions_valued: date, instrument_id, quantity, price, price_source, price_tier, market_value, day_pnl`.
 
 ### 7.3 DuckDB views (created by `store/duck.py` on connect)
 
-`obs_all`, `obs_latest`, `obs_pit(t)` (macro), `daily_close` (one end-of-day value per instrument/ET date, fields `close`, `yield` or `rate`, preferring tier 3 → 2 → 1, with `chosen_source` and `field`; latest-version, not point-in-time; consumers label by field/unit per P-009), `overnight_change(date)` (macro), `source_log`, `dq`, `xchecks`, `runs`, `scorecard`, `dim_instrument`, `dim_feed`, `dim_group`.
+`obs_all`, `obs_latest`, `obs_pit(t)` (macro), `daily_close` (one end-of-day value per instrument/ET date, fields `close`, `yield` or `rate`, preferring tier 3 → 2 → 1, with `chosen_source` and `field`; latest-version, not point-in-time; consumers label by field/unit per P-009), `overnight_change(date)` (macro), `source_log`, `dq`, `xchecks`, `runs`, `scorecard`, `futures_contracts` (every recorded row, P-027; readers filter by `ingested_at` for a point-in-time read; never part of `obs_*`), `dim_instrument`, `dim_feed`, `dim_group`.
 
 ### 7.4 Core classes (UML)
 
