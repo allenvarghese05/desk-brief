@@ -6,10 +6,11 @@ here says what a value *is* (P-009), so a yield or an ECB reference rate is neve
 "close".
 
 Order (the approved email mockup, P-024): the read; the note; Moved more than usual (the top
-five of ``BriefModel.movers`` with sigma, source and time); Today; the snapshot (one row per
-market, the underlying instead of its proxy, quiet and missing rows folded into grey lines,
-weekly and monthly series dated); Check before using; a dashboard link; a three-line footer
-with the health count. The full limits and warnings list is on Data health, as the footer says.
+five of ``BriefModel.movers`` with source, time and sigma as size with its window, P-026);
+Today; the snapshot (one row per market, the underlying instead of its proxy, quiet and
+missing rows folded into grey lines, weekly and monthly series dated); Check before using; a
+dashboard link; a three-line footer with the health count. The full limits and warnings list
+is on Data health, as the footer says.
 
 Email safety: tables for rows, inline CSS only (no ``<style>`` block, no script, no external
 resources), one 640 px column. The template is ``templates/brief.html.j2``; autoescape is on.
@@ -95,11 +96,14 @@ def _movers_note(m: BriefModel) -> str:
     if not windows:
         return ""
     if len(windows) == 1:
-        text = f"σ compares the move with that market's last {windows[0]} daily moves"
+        text = (
+            "σ is the size of a move against the usual size of that market's last "
+            f"{windows[0]} daily moves, never its direction"
+        )
     else:
         text = (
-            "σ compares each move with that market's own recent daily moves "
-            f"({windows[0]} to {windows[-1]} of them)"
+            "σ is the size of each move against the usual size of that market's own recent "
+            f"daily moves ({windows[0]} to {windows[-1]} of them), never its direction"
         )
     since = _since(m)
     if since:
@@ -190,8 +194,8 @@ def render_text(model: BriefModel, *, dashboard: str | None = None) -> str:
         for x in model.movers[:TOP_MOVERS]:
             check = " (check)" if x.check else ""
             out.append(
-                f"  {x.short}{check}: {x.value_text} {x.change_text}, {x.sigma:.1f}σ "
-                f"({x.source}, {TIER_NAME[x.tier]}, {x.as_of_text})"
+                f"  {x.short}{check}: {x.value_text} {x.change_text} "
+                f"({x.source}, {TIER_NAME[x.tier]}, {x.as_of_text}), {x.label}"
             )
         out.append(f"  {_movers_note(model)}")
     else:

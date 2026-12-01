@@ -9,6 +9,7 @@ nothing.
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -19,7 +20,13 @@ import pytest
 from brief_synth import FRI, MON, MON_0700, THU, World, daily, et, tick
 from deskbrief.calendars import is_business_day
 from deskbrief.query import ChangeRow, ValueRow
-from deskbrief.report.model import NO_DAILY_BASIS_NOTE, BriefModel, Row, _caveats
+from deskbrief.report.model import (
+    NO_DAILY_BASIS_NOTE,
+    BriefModel,
+    Row,
+    _caveats,
+    size_text,
+)
 
 CYCLE = (1, 2, 3, 4, 5)
 START = date(2026, 9, 1)
@@ -109,7 +116,13 @@ def test_movers_are_rankable_changes_at_or_above_z_warn_in_sigma_order(tmp_path:
     assert es.source == "Yahoo"
     assert es.tier == 2
     assert es.basis.startswith("previous NYSE close (13 Nov)")
-    assert es.text.startswith("S&P fut −1.6% is ")
+    assert es.window == "since previous NYSE close (13 Nov)"
+    # P-026: sigma is size against usual, with the move it scores
+    assert es.text == (
+        f"S&P fut −1.6% since previous NYSE close (13 Nov) is {es.sigma:.1f}σ larger than usual "
+        "(prior 30 daily moves)"
+    )
+    assert es.label == f"{es.sigma:.1f}σ larger than usual for the move {es.window}"
     # the email's notable list is the same ranking, in the same order
     assert [n.instrument_id for n in m.notable if n.kind == "move"] == ["WTI", "UST_2Y", "ES_F"]
 
@@ -446,3 +459,22 @@ def test_the_pair_fallback_uses_only_the_latest_session(tmp_path: Path) -> None:
     # the latest date both have is Friday, but the window before it is Wed to Fri for GLD:
     # only a window ending on both baselines' own session is used, and Thu is missing
     assert all("Wed" not in c.text for c in caveats if c.kind == "pair")
+
+
+# ---------------------------------------------------------------------------
+# T68 (P-026): one sigma per move, labelled as size, naming its window
+# ---------------------------------------------------------------------------
+
+
+def test_sigma_is_worded_as_size_never_as_a_direction() -> None:
+    """The label test (P-026): the exact wording is pinned. A sigma below zero is a move smaller
+    than usual, never a fall: no sign and no direction word, whatever the value."""
+    assert size_text(3.62) == "3.6σ larger than usual"
+    assert size_text(0.96) == "1.0σ larger than usual"
+    assert size_text(-0.41) == "0.4σ smaller than usual"
+    assert size_text(-1.4) == "1.4σ smaller than usual"
+    assert size_text(0.04) == size_text(-0.04) == "usual size"  # never a signed zero
+    for z in (-3.0, -0.41, -0.04, 0.0, 0.04, 0.96, 3.62):
+        text = size_text(z)
+        assert not re.search(r"[−+-]", text), text
+        assert not re.search(r"\b(up|down|fell|rose|higher|lower|gain|loss)\b", text), text

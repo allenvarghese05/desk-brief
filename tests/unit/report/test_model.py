@@ -517,7 +517,7 @@ def test_notable_window_excludes_the_scored_official_move(tmp_path: Path) -> Non
     w = World(tmp_path)
     w.observations(rows)
     (move,) = [n for n in build(w).notable if n.kind == "move"]
-    assert move.text.endswith("vs prior 30 daily moves")
+    assert move.text.endswith("larger than usual (prior 30 daily moves)")
     z = float(move.text.split(" is ")[1].split("σ")[0])
     assert z > 20  # 15bp against ~1.5bp +/- 0.5; with itself in the window it would be ~5
 

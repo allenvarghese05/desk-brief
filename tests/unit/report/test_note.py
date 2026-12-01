@@ -158,7 +158,8 @@ def test_a_valid_reply_is_rendered_from_the_briefs_own_strings(
     assert n.reason is None
     assert n.sentences == (
         # the verb says the direction, so the change is shown without its sign
-        f"S&P futures fell {es.change_text.lstrip('−')}, a {es.sigma:.1f}σ day.",
+        # P-026: the email's own sigma label, size against usual with its window
+        f"S&P futures fell {es.change_text.lstrip('−')}, {es.label}.",
         "10-year fell 3bp to 4.37%.",
         "EUR/USD rose 0.4% as of Fri.",
     )
@@ -600,7 +601,7 @@ def test_the_facts_hold_each_markets_display_strings(model: BriefModel, world: W
     payload = facts(model, world.config, {1})
     es = _es(model)
     assert {"market_id": "ES_F", "name": "S&P futures", "change": es.change_text,
-            "level": es.value_text, "sigma": f"{es.sigma:.1f}σ"} in payload["markets"]  # fmt: skip
+            "level": es.value_text, "sigma": es.label} in payload["markets"]  # fmt: skip
     assert ["BRENT", "WTI"] not in payload["allowed_contrasts"]  # Brent is not in today's brief
 
 
@@ -686,8 +687,9 @@ def test_the_note_uses_the_desks_short_names(model: BriefModel, world: World) ->
     assert note_mod.note_name("HY_OAS", "ICE BofA US high-yield option-adjusted spread") == (
         "high-yield spread"
     )
-    k = Market("HY_OAS", "high-yield spread", "spread", "+27bp", "4.12%", "3.6σ")
-    assert (
-        note_mod._sentence(k, "move_and_sigma")[0] == "High-yield spread widened 27bp, a 3.6σ day."
+    label = "3.6σ larger than usual for the move since previous official value (12 Nov)"
+    k = Market("HY_OAS", "high-yield spread", "spread", "+27bp", "4.12%", label)
+    assert note_mod._sentence(k, "move_and_sigma")[0] == (
+        f"High-yield spread widened 27bp, {label}."
     )
     assert note_mod.note_name("AAPL", "Apple Inc. (common stock)") == "Apple Inc."

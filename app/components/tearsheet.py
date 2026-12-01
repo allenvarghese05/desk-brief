@@ -3,15 +3,16 @@
 * performance over horizons (1D from the report; 1W, 1M, 3M, YTD, 1Y from daily closes),
   a weekly series (``1w``) shows its week-on-week change first and says that daily-move
   statistics need daily values; index levels and positions change in points, never in %,
-* risk and range (realised volatility, today's move in standard deviations, drawdown, 52-week
-  range), each saying how many days it needs when the store holds fewer,
+* risk and range (realised volatility, the latest move's size repeated from the brief, never
+  scored here (P-026), drawdown, 52-week range), each saying how many days it needs when the
+  store holds fewer,
 * every value we hold for the instrument: one line per source, dataset, field and interval,
   with when it was true (as of) and when we fetched it,
 * source agreement over time (cross-checks naming the instrument) and corrections (revisions).
 
 Statistics respect data gaps (T58): a horizon refuses a base close older than the horizon
-allows and says "no data"; realised volatility, sigma and drawdown skip every move across a
-gap of more than :data:`GAP_BDAYS` business days and say so; a date span names the year when it
+allows and says "no data"; realised volatility and drawdown skip every move across a gap of
+more than :data:`GAP_BDAYS` business days and say so; a date span names the year when it
 crosses one.
 
 Every figure is printed through ``values.value_cell`` with a :class:`Provenance` naming its
@@ -40,13 +41,12 @@ from app.components.instrument import caveats, exposed_sources
 from app.components.values import TIER_GLYPH, TIER_NAME, Provenance, value_cell
 
 from deskbrief.config import Config
-from deskbrief.query import LEVEL_FIELDS
-from deskbrief.report.model import Row
+from deskbrief.query import LEVEL_FIELDS, ChangeRow, source_name
+from deskbrief.report.model import Row, sigma_label
 from deskbrief.timeutil import et_date, to_et
 
 _MINUS = "−"
 VOL_DAYS = 20  # realised volatility window (trading days)
-SIGMA_MIN_DAYS = 20  # fewest daily moves for a standard deviation
 HORIZONS: tuple[tuple[str, int | None], ...] = (
     ("1W", 7),
     ("1M", 30),
@@ -363,9 +363,68 @@ def _fact(label: str, value: str) -> str:
     return f'<div class="db-fact"><span>{escape(label)}</span><b>{value}</b></div>'
 
 
-def risk_html(row: Row, bars: pd.DataFrame) -> str:
-    """Realised vol, today's move in sigmas, max drawdown and the 52-week range, as label and
-    value rows and a labelled range bar. Moves across a gap are skipped and the card says so."""
+def _no(why: str) -> str:
+    """The brief's own reason for printing no sigma, said on screen (no ``title``)."""
+    return f'<span class="db-unavailable">{escape(why)}</span>'
+
+
+NO_MOVE_YET = "no move since the last close yet"
+NOT_SCORED = "not scored by the brief"
+
+
+def _brief_reason(row: Row, ch: ChangeRow | None) -> str:
+    """Why the brief printed no sigma for ``row``, in the brief's own words: ``Row.sigma_note``,
+    the change's own note when it has no baseline (``ChangeRow.note``), why it is kept out of
+    the ranking (``ChangeRow.unranked_reason``, worded as the watchlist words it), and only when
+    the brief gives none a neutral "not scored by the brief"."""
+    if row.sigma_note:
+        return row.sigma_note
+    if ch is not None and ch.status == "no_baseline" and ch.note:
+        return ch.note
+    if ch is not None and ch.unranked_reason:
+        return f"not ranked: {ch.unranked_reason}"
+    return NOT_SCORED
+
+
+def _latest_move(row: Row, weekly: bool) -> list[tuple[str, str]]:
+    """The "Latest move" fact (P-026, T68, PR #107 review round 5). The tearsheet never scores a
+    move itself: it repeats what the brief says for ``row``, so it can never disagree with it.
+
+    1. the brief scored the move (``Row.sigma`` set): its sigma with the brief's own label
+       (``report.model.sigma_label``, the text the hero and the brief print) and the source of
+       the value it scored;
+    2. no new value since the last close (``status == "no_move_yet"``): "no move since the last
+       close yet", never yesterday's close-to-close sigma, which the brief does not show either;
+    3. otherwise the brief's own reason for no sigma (:func:`_brief_reason`).
+    """
+    if weekly:
+        note = '<span class="db-unavailable">weekly series: needs daily values</span>'
+        return [("Latest move", note)]
+    ch = row.change
+    if row.sigma is not None and ch is not None and ch.previous is not None:
+        what = (
+            f"the brief's sigma for this move ({source_name(ch.previous.source)} "
+            f"{ch.previous.dataset} to {source_name(ch.last.source)} {ch.last.dataset}), "
+            "repeated as the brief prints it"
+        )
+        prev, last = et_date(ch.previous.as_of), et_date(ch.last.as_of)
+        p = Provenance(
+            source_name(ch.last.source), ch.last.tier, date_span(prev, last), what,
+            flags=_flags(row, latest=True),
+        )  # fmt: skip
+        text = sigma_label(row.sigma, ch)
+        return [("Latest move", value_cell(text, p, compact=True, show_as_of=False))]
+    if ch is not None and ch.status == "no_move_yet":
+        return [("Latest move", _no(NO_MOVE_YET))]
+    return [("Latest move", _no(_brief_reason(row, ch)))]
+
+
+def risk_html(row: Row, bars: pd.DataFrame, window: int) -> str:
+    """Realised vol, the latest move's size, max drawdown and the 52-week range, as label and
+    value rows and a labelled range bar. Volatility and drawdown skip moves across a gap and
+    the card says so. The latest move repeats the brief (:func:`_latest_move`, P-026): its
+    sigma, or its reason for none; the tearsheet never scores a move. ``window`` is
+    ``checks.anomaly.window_days``, named in the note under a printed sigma."""
     if bars.empty:
         return '<div class="db-empty">No daily history yet.</div>'
     yields = _is_yield(bars)
@@ -384,55 +443,22 @@ def risk_html(row: Row, bars: pd.DataFrame) -> str:
     vol_label = f"Realised vol, {VOL_DAYS} days"
     if skip:
         note = f'<span class="db-unavailable">{skip}</span>'
-        facts += [(vol_label, note), ("Latest move", note)]
+        facts.append((vol_label, note))
     elif n >= VOL_DAYS:
         used = moves.tail(VOL_DAYS)
         vol = float(used.std()) * math.sqrt(252)
         text = f"{vol:,.0f} bp" if yields else f"{vol:.1f}%"
-        window = bars.iloc[max(0, int(used.index[0]) - 1) :]
-        gone = _skipped(bars, window["d"].iloc[0])
+        vbars = bars.iloc[max(0, int(used.index[0]) - 1) :]
+        gone = _skipped(bars, vbars["d"].iloc[0])
         skipped += gone
         what = f"{VOL_DAYS}-day realised volatility, annualised"
         p = _bar_prov(
-            window, what + (f"; {_gap_note(gone)}" if gone else ""), flags=_flags(row, latest=False)
+            vbars, what + (f"; {_gap_note(gone)}" if gone else ""), flags=_flags(row, latest=False)
         )
         facts.append((vol_label, value_cell(text, p, compact=True, show_as_of=False)))
     else:
         facts.append((vol_label, _need(VOL_DAYS + 1, n + 1)))
-    latest = _latest(row, bars)
-    if skip is None and latest is not None and n >= SIGMA_MIN_DAYS:
-        value, day = latest
-        last_close = float(bars["close"].iloc[-1])
-        last_day = bars["d"].iloc[-1].date()
-        intraday = day > last_day
-        across = (
-            int(np.busday_count(last_day, day)) > GAP_BDAYS
-            if intraday
-            else (len(bars) - 1) not in moves.index  # the last move was across a gap
-        )
-        today = _move(value, last_close, mode)[0] if intraday else float(moves.iloc[-1])
-        hist = moves if intraday else moves.iloc[:-1]
-        sd = float(hist.tail(60).std())
-        if across:
-            facts.append(
-                ("Latest move", '<span class="db-unavailable">no data<span class="db-sr"> '
-                 "(the latest move spans a gap in the data)</span></span>")
-            )  # fmt: skip
-        elif sd > 0:
-            window = bars.iloc[max(0, int(hist.tail(60).index[0]) - 1) :]
-            gone = _skipped(bars, window["d"].iloc[0])
-            skipped += gone
-            what = f"latest move in standard deviations of {len(hist.tail(60))} daily moves"
-            p = _bar_prov(
-                window,
-                what + (f"; {_gap_note(gone)}" if gone else ""),
-                latest=row if intraday else None,
-                flags=_flags(row, latest=intraday),
-            )
-            text = f"{today / sd:+.1f}σ".replace("-", _MINUS)
-            facts.append(("Latest move", value_cell(text, p, compact=True, show_as_of=False)))
-    elif skip is None:
-        facts.append(("Latest move", _need(SIGMA_MIN_DAYS + 1, n + 1)))
+    facts += _latest_move(row, weekly)
     if mode == "%" and len(bars) >= 2:
         recent = bars[bars["d"] >= bars["d"].iloc[-1] - pd.Timedelta(days=DRAWDOWN_DAYS)]
         dd = 0.0
@@ -452,7 +478,13 @@ def risk_html(row: Row, bars: pd.DataFrame) -> str:
     note = ""
     if skipped:
         uniq = list(dict.fromkeys(skipped))
-        note = f'<div class="db-note db-gapnote">Vol, sigma and drawdown {_gap_note(uniq)}.</div>'
+        note = f'<div class="db-note db-gapnote">Vol and drawdown {_gap_note(uniq)}.</div>'
+    if row.sigma is not None and not weekly:
+        note += (
+            '<div class="db-note">Latest move repeats the brief\'s σ: the size of the move '
+            f"against the usual size of up to {window} daily moves before it, never its "
+            "direction.</div>"
+        )
     return f'<div class="db-facts">{body}</div>{note}{range_html(row, bars)}'
 
 
