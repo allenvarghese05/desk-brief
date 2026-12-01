@@ -3,17 +3,17 @@
 * performance over horizons (1D from the report; 1W, 1M, 3M, YTD, 1Y from daily closes),
   a weekly series (``1w``) shows its week-on-week change first and says that daily-move
   statistics need daily values; index levels and positions change in points, never in %,
-* risk and range (realised volatility, the latest daily move's size as the brief scores it
-  (P-026), drawdown, 52-week range), each saying how many days it needs when the store holds
-  fewer,
+* risk and range (realised volatility, the latest move's size repeated from the brief, never
+  scored here (P-026), drawdown, 52-week range), each saying how many days it needs when the
+  store holds fewer,
 * every value we hold for the instrument: one line per source, dataset, field and interval,
   with when it was true (as of) and when we fetched it,
 * source agreement over time (cross-checks naming the instrument) and corrections (revisions).
 
 Statistics respect data gaps (T58): a horizon refuses a base close older than the horizon
 allows and says "no data"; realised volatility and drawdown skip every move across a gap of
-more than :data:`GAP_BDAYS` business days and say so, and a latest move across one is "no
-data"; a date span names the year when it crosses one.
+more than :data:`GAP_BDAYS` business days and say so; a date span names the year when it
+crosses one.
 
 Every figure is printed through ``values.value_cell`` with a :class:`Provenance` naming its
 source, tier, date and what it is. Derived statistics name the closes they were computed from.
@@ -33,7 +33,6 @@ from datetime import date, datetime, timedelta
 from html import escape
 from typing import Any
 
-import duckdb
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -41,18 +40,9 @@ from app.components import data
 from app.components.instrument import caveats, exposed_sources
 from app.components.values import TIER_GLYPH, TIER_NAME, Provenance, value_cell
 
-from deskbrief.checks.anomaly import MIN_MOVES
 from deskbrief.config import Config
-from deskbrief.query import (
-    LEVEL_FIELDS,
-    ChangeRow,
-    SeriesKey,
-    ValueRow,
-    series_by_feed,
-    series_key,
-    source_name,
-)
-from deskbrief.report.model import Row, last_close_sigma, size_text
+from deskbrief.query import LEVEL_FIELDS, ChangeRow, source_name
+from deskbrief.report.model import Row, sigma_label
 from deskbrief.timeutil import et_date, to_et
 
 _MINUS = "−"
@@ -373,156 +363,68 @@ def _fact(label: str, value: str) -> str:
     return f'<div class="db-fact"><span>{escape(label)}</span><b>{value}</b></div>'
 
 
-def _daily_change(row: Row) -> ChangeRow | None:
-    """``row``'s change when it is one daily value against another (close to close, official
-    to official), the window the brief judges; None otherwise. The one guard
-    :func:`_daily_key` and :func:`_latest_move` share."""
-    ch = row.change
-    if ch is None or ch.previous is None:
-        return None
-    return ch if ch.last.interval == "1d" and ch.previous.interval == "1d" else None
-
-
-def _daily_key(row: Row) -> SeriesKey | None:
-    """The one daily series a latest move may be scored on, never the dashboard's stitched
-    daily bars (which take the highest tier each day and so mix FRED spot with Yahoo futures,
-    or Stooq with Yahoo): the baseline's own series when the baseline is daily, the last
-    value's own series only when there is no baseline yet (no move yet). None otherwise (no
-    value, or an FX pair's quote against its New York 17:00 quote). A daily-to-daily change
-    is never rescored (:func:`_latest_move` repeats the brief), so its key is not read."""
-    ch = row.change
-    if ch is None:
-        return None
-    if ch.previous is not None:
-        return series_key(ch.previous) if ch.previous.interval == "1d" else None
-    return series_key(ch.last) if ch.last.interval == "1d" else None
-
-
-def scored_feed(
-    conn: duckdb.DuckDBPyConnection,
-    row: Row,
-    window: int,
-    hidden: frozenset[int],
-    now: datetime,
-) -> tuple[ValueRow, ...]:
-    """The daily series of :func:`_daily_key`, read as ``BriefModel.from_store`` reads a
-    series (``query.series_by_feed`` over ``2 * window`` days, point-in-time at ``now``, hidden
-    tiers left out). Empty when there is none."""
-    key = _daily_key(row)
-    if key is None:
-        return ()
-    rows = series_by_feed(conn, window * 2, now, keys={key}).get(key, ())
-    return tuple(r for r in rows if r.tier not in hidden)
-
-
-@st.cache_data(ttl=data.DATA_CACHE_TTL_SECONDS, show_spinner=False)
-def _feed(
-    _config: Config, where: str, _row: Row, key: SeriesKey, hidden: frozenset[int], ver: str,
-    now: datetime,
-) -> tuple[ValueRow, ...]:  # fmt: skip
-    """:func:`scored_feed` on the shared connection, for the page's own clock ``now`` (the
-    model's report time). ``where``, ``key`` (the series) and ``ver`` key it too."""
-    with data.shared_connection(_config) as conn:
-        return scored_feed(conn, _row, _config.checks.anomaly.window_days, hidden, now)
-
-
-def brief_feed(
-    config: Config, row: Row, hidden: frozenset[int], now: datetime
-) -> tuple[ValueRow, ...]:
-    """:func:`scored_feed` for the page, cached on the data version."""
-    key = _daily_key(row)
-    if key is None:
-        return ()
-    return _feed(config, _where(config), row, key, hidden, data.data_version(config), now)
-
-
 def _no(why: str) -> str:
-    return f'<span class="db-unavailable">no data<span class="db-sr"> ({escape(why)})</span></span>'
+    """The brief's own reason for printing no sigma, said on screen (no ``title``)."""
+    return f'<span class="db-unavailable">{escape(why)}</span>'
 
 
-def _span_label(prev: date, last: date) -> str:
-    return f"Latest move, {prev:%a} {prev.day} {prev:%b} to {last:%a} {last.day} {last:%b}"
+NO_MOVE_YET = "no move since the last close yet"
+NOT_SCORED = "not scored by the brief"
 
 
-def _latest_move(
-    row: Row, feed: tuple[ValueRow, ...], window: int, weekly: bool
-) -> list[tuple[str, str]]:
-    """The "Latest move" fact (P-026, T68, PR #107 review), printed as size against usual with
-    the two dates it spans, never as a signed figure. One rule, so it can never disagree with
-    the brief:
+def _brief_reason(row: Row, ch: ChangeRow | None) -> str:
+    """Why the brief printed no sigma for ``row``, in the brief's own words: ``Row.sigma_note``,
+    the change's own note when it has no baseline (``ChangeRow.note``), why it is kept out of
+    the ranking (``ChangeRow.unranked_reason``, worded as the watchlist words it), and only when
+    the brief gives none a neutral "not scored by the brief"."""
+    if row.sigma_note:
+        return row.sigma_note
+    if ch is not None and ch.status == "no_baseline" and ch.note:
+        return ch.note
+    if ch is not None and ch.unranked_reason:
+        return f"not ranked: {ch.unranked_reason}"
+    return NOT_SCORED
 
-    1. a daily change (close to close, official to official; :func:`_daily_change`) is the
-       window the brief judged: the tearsheet repeats it, ``Row.sigma`` with its label, or the
-       brief's own reason (``Row.sigma_note``, or why it is not ranked) when it gave none. It is
-       never rescored, on any series: the brief's window may join two like-for-like series
-       (Stooq's Friday close against Yahoo's Thursday close), and the brief declines a sigma
-       when the baseline's series is too short;
-    2. otherwise the last move of one daily series, ``feed`` (:func:`_daily_key`), with the
-       brief's scoring (``report.model.last_close_sigma``: |move| against the usual size of up
-       to ``window`` daily moves before it): the last value's series when there is no move yet,
-       or the daily baseline's series under a newer quote, whose last move is an earlier window
-       than the hero's and names its own dates;
-    3. with neither, "no data" and why. A separately scored move across a gap is "no data".
+
+def _latest_move(row: Row, weekly: bool) -> list[tuple[str, str]]:
+    """The "Latest move" fact (P-026, T68, PR #107 review round 5). The tearsheet never scores a
+    move itself: it repeats what the brief says for ``row``, so it can never disagree with it.
+
+    1. the brief scored the move (``Row.sigma`` set): its sigma with the brief's own label
+       (``report.model.sigma_label``, the text the hero and the brief print) and the source of
+       the value it scored;
+    2. no new value since the last close (``status == "no_move_yet"``): "no move since the last
+       close yet", never yesterday's close-to-close sigma, which the brief does not show either;
+    3. otherwise the brief's own reason for no sigma (:func:`_brief_reason`).
     """
     if weekly:
         note = '<span class="db-unavailable">weekly series: needs daily values</span>'
         return [("Latest move", note)]
-    ch = _daily_change(row)
-    if ch is not None:  # the brief judged this window: repeat it, never rescore
-        assert ch.previous is not None
-        prev, last = et_date(ch.previous.as_of), et_date(ch.last.as_of)
-        if row.sigma is None:
-            why = row.sigma_note or (
-                f"not ranked: {ch.unranked_reason}" if ch.unranked_reason else "no sigma"
-            )
-            return [(_span_label(prev, last), _no(why))]
-        base = f"{source_name(ch.previous.source)} {ch.previous.dataset}"
+    ch = row.change
+    if row.sigma is not None and ch is not None and ch.previous is not None:
         what = (
-            f"the brief's sigma of this move ({base} to {source_name(ch.last.source)} "
-            f"{ch.last.dataset}): its size against the usual size of the daily moves of {base} "
-            "before it"
+            f"the brief's sigma for this move ({source_name(ch.previous.source)} "
+            f"{ch.previous.dataset} to {source_name(ch.last.source)} {ch.last.dataset}), "
+            "repeated as the brief prints it"
         )
+        prev, last = et_date(ch.previous.as_of), et_date(ch.last.as_of)
         p = Provenance(
-            ch.last.source, ch.last.tier, date_span(prev, last), what,
+            source_name(ch.last.source), ch.last.tier, date_span(prev, last), what,
             flags=_flags(row, latest=True),
         )  # fmt: skip
-        return [(_span_label(prev, last), value_cell(size_text(row.sigma), p, compact=True,
-                                                     show_as_of=False))]  # fmt: skip
-    if not feed:
-        if row.change is None:
-            why = "no value stored yet"
-        else:
-            why = row.sigma_note or "no daily values of its own series"
-        return [("Latest move", _no(why))]
-    if len(feed) < MIN_MOVES + 2:
-        return [("Latest move", _need(MIN_MOVES + 2, len(feed)))]
-    last, prev = et_date(feed[-1].as_of), et_date(feed[-2].as_of)
-    if int(np.busday_count(prev, last)) > GAP_BDAYS:
-        return [("Latest move", _no("the latest move spans a gap in the data"))]
-    z, used = last_close_sigma([r.value for r in feed], feed[-1].unit, window)
-    if z is None:
-        return [("Latest move", _no("too few earlier daily moves, or none of a usual size"))]
-    first = et_date(feed[-(used + 2)].as_of) if used + 2 <= len(feed) else et_date(feed[0].as_of)
-    what = (
-        f"the brief's scoring of the move into {last.day} {last:%b} of {feed[-1].source} "
-        f"{feed[-1].dataset}: its size against the usual size of the {used} daily moves before "
-        "it, on that one series"
-    )
-    p = Provenance(
-        feed[-1].source, feed[-1].tier, date_span(first, last), what,
-        flags=_flags(row, latest=False),
-    )  # fmt: skip
-    return [(_span_label(prev, last), value_cell(size_text(z), p, compact=True,
-                                                 show_as_of=False))]  # fmt: skip
+        text = sigma_label(row.sigma, ch)
+        return [("Latest move", value_cell(text, p, compact=True, show_as_of=False))]
+    if ch is not None and ch.status == "no_move_yet":
+        return [("Latest move", _no(NO_MOVE_YET))]
+    return [("Latest move", _no(_brief_reason(row, ch)))]
 
 
-def risk_html(row: Row, bars: pd.DataFrame, window: int, feed: tuple[ValueRow, ...] = ()) -> str:
-    """Realised vol, the latest daily move's size, max drawdown and the 52-week range, as label
-    and value rows and a labelled range bar. Volatility and drawdown skip moves across a gap and
-    the card says so. The latest move follows :func:`_latest_move`'s rule (P-026): for a daily
-    change it repeats the brief's sigma, or the brief's reason for none; otherwise it scores
-    one daily series, ``feed`` (:func:`brief_feed`), exactly as the brief scores a move, with
-    ``window`` = ``checks.anomaly.window_days``; with neither it says "no data" and why."""
+def risk_html(row: Row, bars: pd.DataFrame, window: int) -> str:
+    """Realised vol, the latest move's size, max drawdown and the 52-week range, as label and
+    value rows and a labelled range bar. Volatility and drawdown skip moves across a gap and
+    the card says so. The latest move repeats the brief (:func:`_latest_move`, P-026): its
+    sigma, or its reason for none; the tearsheet never scores a move. ``window`` is
+    ``checks.anomaly.window_days``, named in the note under a printed sigma."""
     if bars.empty:
         return '<div class="db-empty">No daily history yet.</div>'
     yields = _is_yield(bars)
@@ -556,7 +458,7 @@ def risk_html(row: Row, bars: pd.DataFrame, window: int, feed: tuple[ValueRow, .
         facts.append((vol_label, value_cell(text, p, compact=True, show_as_of=False)))
     else:
         facts.append((vol_label, _need(VOL_DAYS + 1, n + 1)))
-    facts += _latest_move(row, feed, window, weekly)
+    facts += _latest_move(row, weekly)
     if mode == "%" and len(bars) >= 2:
         recent = bars[bars["d"] >= bars["d"].iloc[-1] - pd.Timedelta(days=DRAWDOWN_DAYS)]
         dd = 0.0
@@ -577,11 +479,11 @@ def risk_html(row: Row, bars: pd.DataFrame, window: int, feed: tuple[ValueRow, .
     if skipped:
         uniq = list(dict.fromkeys(skipped))
         note = f'<div class="db-note db-gapnote">Vol and drawdown {_gap_note(uniq)}.</div>'
-    if any(k.startswith("Latest move, ") for k, _ in facts):
+    if row.sigma is not None and not weekly:
         note += (
-            '<div class="db-note">Latest move is sized as the brief sizes a move: σ against '
-            f"the usual size of up to {window} daily moves before it, so larger or smaller than "
-            "usual, never up or down.</div>"
+            '<div class="db-note">Latest move repeats the brief\'s σ: the size of the move '
+            f"against the usual size of up to {window} daily moves before it, never its "
+            "direction.</div>"
         )
     return f'<div class="db-facts">{body}</div>{note}{range_html(row, bars)}'
 

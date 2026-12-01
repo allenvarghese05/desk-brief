@@ -812,7 +812,7 @@ def _css() -> str:
 .db-src-row > b {{ font-weight: 500; color: {t.TEXT}; text-align: right; white-space: nowrap; }}
 .db-src-row .db-fig {{ text-align: right; }}
 .db-facts {{ margin: 0; }}
-.db-fact {{ display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px;
+.db-fact {{ display: grid; grid-template-columns: fit-content(60%) minmax(0, 1fr); column-gap: 16px;
   align-items: baseline; padding: 9px 0; border-top: 1px solid {t.DIVIDER}; }}
 .db-fact:first-child {{ border-top: 0; padding-top: 0; }}
 .db-fact > span {{ color: {t.SECONDARY}; font-size: {t.SIZE_BODY}px; min-width: 0; }}

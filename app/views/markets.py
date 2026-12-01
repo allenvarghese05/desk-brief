@@ -487,8 +487,7 @@ def _notes(config: Config, ov: data.Overview, row: Row, hidden: frozenset[int]) 
         with risk, st.container(key="db-risk"):
             bars = data.load_bars(config, iid, hidden)
             window = config.checks.anomaly.window_days
-            feed = tearsheet.brief_feed(config, row, hidden, ov.as_of)
-            risk_card = tearsheet.risk_html(row, bars, window, feed)
+            risk_card = tearsheet.risk_html(row, bars, window)
             _html(st, panels.label("Risk and range") + risk_card)
             with st.container(key="db-links"):
                 if ladder and st.button(

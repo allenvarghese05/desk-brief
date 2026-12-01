@@ -885,25 +885,13 @@ def size_score(last: float, prior: np.ndarray) -> float | None:
     """The T20 anomaly score of one move (``checks.anomaly``): ``last`` (an absolute move from
     ``daily_moves``) against the mean and sample std of the finite moves in ``prior``, rounded
     to 0.01. None when fewer than ``MIN_MOVES`` earlier moves, a non-finite move or a window
-    with no spread leave nothing to score. The brief's ranking and the tearsheet's last close
-    both call this, so one move has one sigma (P-026)."""
+    with no spread leave nothing to score. Only the brief's ranking (:func:`_scores`) calls
+    this: every other surface repeats the sigma it set, so one move has one sigma (P-026)."""
     prior = prior[np.isfinite(prior)]
     std = float(prior.std(ddof=1)) if len(prior) > 1 else 0.0
     if len(prior) < MIN_MOVES or not np.isfinite(last) or std < 1e-12:
         return None
     return round((last - float(prior.mean())) / std, 2)
-
-
-def last_close_sigma(closes: Sequence[float], unit: str, window: int) -> tuple[float | None, int]:
-    """The brief's sigma (:func:`size_score`) of a daily series' last move, the move into its
-    last close, against the ``window`` moves before it; and how many earlier moves it used. The
-    same scoring as :func:`_scores` for a change whose baseline is the close before."""
-    moves = daily_moves(np.asarray(closes, dtype=float), unit)
-    if len(moves) == 0:
-        return None, 0
-    prior = moves[:-1][-window:]
-    prior = prior[np.isfinite(prior)]
-    return size_score(float(moves[-1]), prior), len(prior)
 
 
 @dataclass(frozen=True)
@@ -1616,7 +1604,6 @@ __all__ = [
     "SnapRow",
     "check_counts",
     "field_label",
-    "last_close_sigma",
     "sigma_label",
     "sigma_window",
     "size_score",
