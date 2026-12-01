@@ -105,7 +105,7 @@ Cut order if behind: T41 → T40 → T33 → dashboard pages 5–6. Never cut: T
 | H11 | Add the `DESKBRIEF_SEC_USER_AGENT` secret; run `scripts/probes/probe_t65_edgar.py` and `scripts/probes/probe_t65_fiscaldata.py`; on a pass, the planner opens the one-line PRs that set `enabled: true` | T65 going live, T72 |
 | H12 | Decide whether to buy Alpaca's overnight (Blue Ocean) data subscription, after T71's probe reports what the free feeds carry | T71 follow-up |
 | H13 | Choose the single stocks for `filings.companies` and the watchlist (P-026: the repo never says why a name is listed). P-028: this is only the brief's names; any company can be looked up on the dashboard, and the current stocks stay until you name others | T72 |
-| H14 | Add `DESKBRIEF_SEC_USER_AGENT` to the dashboard's Streamlit secrets and to your local `.env` (the same contact string as H11; never pasted in chat) | T75 going live |
+| H14 | Add `DESKBRIEF_SEC_USER_AGENT` to the dashboard's Streamlit secrets and to your local `.env` (the same contact string as H11; never pasted in chat) | T75 going live (with H11 and `edgar` enabled) |
 
 ---
 
@@ -1525,41 +1525,54 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
 
 The owner asked for every US-listed stock to be searchable from the dashboard, while the morning brief keeps its short list. P-028 records why the lookup is live and on demand and never touches the store.
 
-Order: **T75** can start any time; T65 (the EDGAR adapter) and T67 (the Company section) are merged. It needs no `config.yaml` change and no contract file. The owner's H14 is needed before it works outside tests. T74 also edits `docs/sources/yahoo.md`; whichever of the two merges second rebases onto the other's section.
+Order: **T75** can be built and tested any time, because T65 (the EDGAR adapter) and T67 (the Company section) are merged. It needs no contract file and does not edit `config.yaml`. Before it works outside tests, it needs H11 and the one-line PR that sets `edgar` to `enabled: true` (the HTTP client refuses every request for a disabled source), and the owner's H14. T74 owns `src/deskbrief/sources/yahoo.py`; T75 does not edit it. Both edit `docs/sources/yahoo.md`; whichever merges second rebases onto the other's section.
 
 The Phase 4C to 4E rules still apply: provenance, the synthetic store and fake HTTP for screenshots, no `title` attributes, hosted mode never shows tier 1, the flat-CSS checker on every CSS source, tests outside Owns, and no regressions.
 
 #### T75 — Look up any company by ticker
-- **Depends:** T65 and T67 merged; H14 to work outside tests · **Owns:**
-  - `src/deskbrief/lookup.py` (new): the ticker list, the lookup and its result type;
-  - `app/pages/7_Look_up.py` (new) and `app/components/lookup.py` (new);
+- **Depends:** T65 and T67 merged; H11 with `edgar` enabled, and H14, to work outside tests · **Owns:**
+  - `src/deskbrief/lookup.py` (new): the ticker list, the lookup, its result type and the hosted-prices switch;
+  - `app/pages/7_Look_up.py` (new), `app/components/lookup.py` (new), and one new row in `PAGES` in `app/Home.py` (pages are routed only through that tuple);
   - `docs/sources/edgar.md` and `docs/sources/yahoo.md` (a "Lookups" section each: what is fetched and how often);
   - `tests/unit/test_lookup_t75.py` and `tests/unit/app/test_lookup_t75.py` (new).
 - Deliverables:
-  - **Ticker list.** Fetch the SEC's public ticker-to-CIK list with the contact User-Agent, at most once a day (cached). A search only accepts a ticker on that list, and builds every request URL from the list's CIK, never from the typed text. An unknown ticker shows "not in the SEC's company list".
-  - **Lookup.** For one ticker:
-    - recent filings from EDGAR submissions, parsed with the existing `edgar` helpers (form, filed date, link to sec.gov);
-    - about a year of daily closes from the existing Yahoo `history` adapter (`fetch` and `parse` with the app's HTTP client, one symbol).
-    Each value carries its source, tier and as-of time, like any other figure. The result is cached for an hour per ticker. A failed source shows its own "no data" line and never a zero, and the other source still shows.
+  - **HTTP client.** `lookup.py` builds one `DefaultHttpClient(config.sources)` per process (`st.cache_resource` on the app side). Every session then shares the `edgar` source's rate limiter and its User-Agent handling. No new client class.
+  - **Ticker list.** Fetch the SEC's public `company_tickers_exchange.json` (ticker, CIK, name, exchange) through that client as the `edgar` source, at most once a day (cached). A search only accepts a ticker on that list. Every request is built from the list's own CIK (SEC) or the list's own ticker (Yahoo), never from the typed text. An unknown ticker shows "not in the SEC's company list".
+  - **Filings.** Fetch EDGAR submissions for the list's CIK through the same client. Parse them with the existing `edgar` helpers (`recent_filings`, `Filing`), showing form, filed date and a link built with `edgar.index_url`, HTML-escaped. Reuse `company.section_html` for the list where it fits.
+  - **Closes.** `YahooSource.parse` keeps only configured symbols, and yfinance does its own HTTP. So `lookup.py` calls `YahooSource._bars` directly for one symbol from the list, for about a year of daily bars, and does not edit `yahoo.py`. It turns them into the same shape `data.build_bars` returns: tier 2, source `yahoo`, as-of the fetch time, and today's unfinished bar dropped with `_final_bar_filter("stock", …)`.
+  - **Result.** Each value carries its source, tier and as-of time, like any other figure. The result is cached for an hour per ticker. A failed source shows its own "no data" line, never a zero, and the other source still shows.
   - **Page.** A search box with suggestions from the ticker list. The result shows:
     - the company name, exchange and CIK;
     - the latest daily close through `value_cell`, and a daily chart through the existing chart component;
     - the recent filings, with their links.
-    Above the result, one line: "Looked up live from <sources> at <time>. Not part of the morning run; no checks applied."
-  - **Configured instruments.** A ticker that is already an instrument links to its tearsheet and Company section instead of showing a second copy.
-  - **Rate limits.** A new lookup costs at most three requests: the ticker list when its cache is cold, submissions, and history. A session makes at most 10 new lookups a minute; past that the page asks the user to wait. Cached results don't count.
-  - **Hosted mode.** Filings show. Looked-up prices show only when the owner has recorded Yahoo's display terms as acceptable (H9); until then the page says prices for looked-up companies show only in local mode. Tier 1 is never fetched.
-  - **No User-Agent.** Without `DESKBRIEF_SEC_USER_AGENT`, the page says the lookup needs the SEC contact User-Agent (H14) and fetches nothing.
+
+    Above the result, one line: "Looked up live from <sources> at <time>. Not part of the morning run; no checks applied." The page file carries no `<style>` (the page test scans `app/pages/`).
+  - **Configured instruments.** A ticker whose CIK is in `filings.companies`, or that equals a configured instrument's Yahoo feed symbol, links to that instrument's tearsheet and Company section instead of showing a second copy.
+  - **Rate limits.** A new lookup makes at most three SEC requests: the ticker list when its cache is cold, then submissions. It makes one Yahoo history call, and yfinance may add its own session calls. A session makes at most 10 new lookups a minute; past that the page asks the user to wait. Cached results don't count.
+  - **Hosted mode.** Filings show. `lookup.py` has a constant, `HOSTED_LOOKUP_PRICES = False`, and a later one-line PR turns it on once H9 records Yahoo's display terms. Until then, hosted mode shows no looked-up prices, makes no Yahoo call, and says prices for looked-up companies show only in local mode. This is stricter on purpose than for configured instruments, whose tier-2 prices hosted mode already shows (`hosted_hidden_tiers: [1]`). Tier 1 is never fetched.
+  - **No User-Agent.** Without `DESKBRIEF_SEC_USER_AGENT`, the page says the lookup needs the SEC contact User-Agent (H14) and fetches nothing. With `edgar` disabled, it says the SEC source is off and shows no "no data" rows.
   - **Nothing stored.** A lookup never writes to the store, never runs in a job, and gets no σ, ranking, cross-check or note.
-- Acceptance (tests with fake HTTP and an invented "Example Corp (EXMP)" and invented CIK, no real figures):
-  - found; not in the list; one source failing while the other shows; no User-Agent fetches nothing;
-  - the typed text never reaches a URL (a ticker with path characters is rejected);
-  - a store whose writes raise is never written to;
-  - the throttle and the hour cache; a configured instrument links to its tearsheet;
-  - hosted mode without H9 shows filings and no prices, and never fetches tier 1.
-  - The flat-CSS checker passes. No `title` attributes. Screenshots at 1500 and 390 px against fake HTTP.
+- Acceptance (invented "Example Corp (EXMP)" and an invented CIK, no real figures):
+  - SEC calls go through a fake `HttpClient`. Yahoo is stubbed by monkeypatching `yf.Ticker` or `YahooSource._bars`, never with network.
+  - These cases each have a test:
+    - found;
+    - not in the list;
+    - one source failing while the other shows;
+    - no User-Agent, and `edgar` disabled, each fetch nothing.
+  - The typed text never reaches a URL; a ticker with path characters is rejected.
+  - A store whose writes raise is never written to.
+  - The throttle and the hour cache work. A configured instrument, matched by CIK or by feed symbol, links to its tearsheet.
+  - Hosted mode with `HOSTED_LOOKUP_PRICES` off shows filings, no prices and no Yahoo call, and never fetches tier 1.
+  - Today's unfinished bar is dropped.
+  - The page is in `PAGES` and has no `<style>`.
+  - The flat-CSS checker passes. No `title` attributes. Screenshots at 1500 and 390 px against the fakes.
   - Live probe: the implementer asks the owner to look up one configured and one unconfigured ticker locally and report what showed (sections present, no figures).
-- Changelog: card created from P-028.
+- Changelog: card created from P-028. PR #110 review round 1:
+  - `edgar` must be enabled (H11), with one shared HTTP client;
+  - Yahoo closes come through `_bars`, because `parse` drops unconfigured symbols;
+  - the page is routed through `PAGES`;
+  - the hosted-prices switch is named;
+  - the exchange comes from `company_tickers_exchange.json`.
 
 ### Phase 5 — Stretch (only after DoD)
 
