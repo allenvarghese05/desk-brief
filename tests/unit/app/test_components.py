@@ -334,7 +334,14 @@ def test_biggest_moves_show_proxy_and_caveats_visibly(monkeypatch: pytest.Monkey
     )  # fmt: skip
     ov = SimpleNamespace(
         sections=[SimpleNamespace(rows=(spy,))],
-        moves=[SimpleNamespace(instrument_id="SPY", text="SPY +1.2% is 3.1σ its usual move")],
+        movers=[
+            SimpleNamespace(
+                instrument_id="SPY",
+                sigma=3.1,
+                change_text="+1.2%",
+                label="3.1σ larger than usual for the move since x",
+            )
+        ],
         as_of=now,
     )
     # T58: biggest moves became a sigma tag on the watchlist row (P-022)

@@ -126,12 +126,13 @@ def test_movers_are_the_top_five_with_sigma_source_and_time(model: BriefModel) -
     movers = section(render_html(model), "Moved more than usual")
     first = model.movers[0]
     assert first.short.replace("&", "&amp;") in movers
-    assert f"{first.sigma:.1f}&sigma;" in movers
+    assert first.label in movers  # P-026: sigma as size with its window, never a bare figure
+    assert "larger than usual for the move since " in movers
     assert "Yahoo &middot; delayed &middot; 06:58" in movers
-    assert "last 30 daily moves" in movers or "daily moves" in movers
+    assert "usual size of that market&#39;s last 30 daily moves, never its direction" in movers
     assert "new since the Fri 07:00 brief" in movers  # the previous brief's clock time
     many = replace(model, movers=model.movers * 4)
-    assert section(render_html(many), "Moved more than usual").count("&sigma;</td>") == 5
+    assert section(render_html(many), "Moved more than usual").count("larger than usual") == 5
 
 
 def test_no_mover_says_so_with_the_previous_brief_time(tmp_path: Path) -> None:

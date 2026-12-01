@@ -129,12 +129,12 @@ def test_risk_volatility_matches_the_formula() -> None:
     from app.components import tearsheet
 
     closes = [100.0, 101.0] * 13
-    html = tearsheet.risk_html(_row(), _bars(closes))
+    html = tearsheet.risk_html(_row(), _bars(closes), 30)
     moves = pd.Series(closes).apply(math.log).diff().dropna() * 100
     vol = float(moves.tail(20).std()) * math.sqrt(252)
     assert f"{vol:.1f}%" in html
     assert "Max drawdown" in html
-    short = tearsheet.risk_html(_row(), _bars(closes[:8]))
+    short = tearsheet.risk_html(_row(), _bars(closes[:8]), 30)
     assert "needs 21d" in short
 
 
@@ -189,7 +189,7 @@ def test_volatility_and_sigma_skip_moves_across_a_gap() -> None:
     from app.components import tearsheet
 
     bars = _gapped(BEFORE, AFTER, GAP_FROM, GAP_TO)
-    html = tearsheet.risk_html(_row(), bars)
+    html = tearsheet.risk_html(_row(), bars, 30)
     closes = pd.Series(BEFORE + AFTER)
     logs = closes.apply(math.log).diff()
     logs.iloc[len(BEFORE)] = float("nan")  # the move across the hole
@@ -205,7 +205,7 @@ def test_drawdown_does_not_cross_a_gap() -> None:
     from app.components import tearsheet
 
     bars = _gapped(BEFORE, AFTER, GAP_FROM, GAP_TO)
-    html = tearsheet.risk_html(_row(), bars)
+    html = tearsheet.risk_html(_row(), bars, 30)
     m = re.search(r"Max drawdown[^<]*</span><b>.*?db-val\">([^<]+)<", html, flags=re.S)
     assert m is not None
     assert m.group(1) != "−50.2%"  # never the fall across the hole
@@ -213,14 +213,18 @@ def test_drawdown_does_not_cross_a_gap() -> None:
     assert m.group(1) == "−1.0%"
 
 
-def test_latest_move_right_after_a_gap_is_no_data() -> None:
+def test_latest_move_right_after_a_gap_is_never_scored_by_the_tearsheet() -> None:
+    """PR #107 review round 5: the tearsheet never scores a move. A row the brief gave no sigma
+    (here no change at all) says so in neutral words, whatever the daily bars hold: across a
+    gap or not, it prints no sigma of its own."""
     from app.components import tearsheet
 
-    bars = _gapped(BEFORE[:30], [100.0], GAP_FROM, GAP_TO)
-    html = tearsheet.risk_html(_row(), bars)
-    latest = html.split("<span>Latest move</span>", 1)[1].split("</div>", 1)[0]
-    assert "no data" in latest
-    assert "σ" not in latest
+    for bars in (_gapped(BEFORE[:30], [100.0], GAP_FROM, GAP_TO),
+                 _bars([100.0, 101.0, 100.5, 102.0] * 10)):  # fmt: skip
+        html = tearsheet.risk_html(_row(), bars, 30)
+        latest = html.split("<span>Latest move</span><b>", 1)[1].split("</b></div>", 1)[0]
+        assert latest == '<span class="db-unavailable">not scored by the brief</span>'
+        assert "σ" not in html
 
 
 def test_date_spans_name_the_year_when_they_cross_one() -> None:
@@ -229,7 +233,7 @@ def test_date_spans_name_the_year_when_they_cross_one() -> None:
     assert tearsheet.date_span(date(2025, 12, 22), date(2026, 1, 9)) == "22 Dec 2025 – 09 Jan 2026"
     assert tearsheet.date_span(date(2026, 10, 1), date(2026, 10, 26)) == "01 Oct – 26 Oct"
     bars = _bars([100.0, 101.0] * 13, end=date(2026, 1, 9))  # 26 closes from mid-December
-    html = tearsheet.risk_html(_row(), bars)
+    html = tearsheet.risk_html(_row(), bars, 30)
     assert re.search(r"\d{2} Dec 2025 – \d{2} Jan 2026", html)
 
 

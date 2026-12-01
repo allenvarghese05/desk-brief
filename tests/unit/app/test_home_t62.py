@@ -9,17 +9,21 @@ ET). Histories move by a repeating 1-5 step cycle, so a final move of 8 steps is
 from __future__ import annotations
 
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from html import escape
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 from streamlit.testing.v1 import AppTest
 from test_home import Run, page
 
-from brief_synth import FRI, MON, MON_0700, THU, World, daily, et, monday_rows, tick
+from brief_synth import FRI, MON, MON_0700, THU, WED, World, daily, et, monday_rows, tick
 from deskbrief.calendars import is_business_day
-from deskbrief.report.model import BriefModel
+from deskbrief.query import series_by_feed, series_key
+from deskbrief.report.model import BriefModel, sigma_label, size_text
 
 REPO = Path(__file__).resolve().parents[3]
 YH = {"source": "yahoo", "dataset": "history", "tier": 2}
@@ -269,7 +273,11 @@ def test_hero_shows_sigma_or_why_there_is_none(tmp_path: Path) -> None:
 
     es = _row(tmp_path / "a", price("ES_F", -8, 6000.0, unit="index_pts"), "ES_F")
     assert es.sigma is not None
-    assert f"· {es.sigma:.1f}σ</span>" in panels.chart_header(es, MON_0700)
+    head = panels.chart_header(es, MON_0700)
+    # P-026: size against usual on its own line, naming the move it scores; never in the pill
+    want = f"{es.sigma:.1f}σ larger than usual for the move since previous NYSE close (13 Nov)"
+    assert f'<div class="db-ch-size">{want}</div>' in head
+    assert "σ" not in head.split('class="db-pill-basis">', 1)[1].split("</span>", 1)[0]
     own = {"source": "yahoo", "dataset": "history", "field": "close", "tier": 2, "unit": "pct"}
     tsy = {"source": "treasury", "dataset": "par_curve", "field": "yield", "unit": "pct"}
     rows = [
@@ -326,3 +334,425 @@ def test_a_proxy_kept_out_of_the_ranking_says_why_beside_its_sigma(tmp_path: Pat
 def test_no_title_attribute_in_v4_markup(run_home: Run, mode: str) -> None:
     at: AppTest = run_home(mode, rows=desk_rows())
     assert " title=" not in page(at)
+
+
+# ---------------------------------------------------------------------------
+# T68 (P-026): one sigma per move, labelled as size, naming its window
+# ---------------------------------------------------------------------------
+
+TSY = {"source": "treasury", "dataset": "par_curve", "field": "yield", "unit": "pct"}
+#: a sigma figure as any surface prints it
+SIGMA = re.compile(r"(\d+\.\d)σ")
+#: what must follow every sigma figure a reader sees: size against usual and its window
+SIZE_LABEL = r"(\d+\.\d)σ (larger|smaller) than usual for the move since [^()]+ \(\d+ \w{3}\)"
+
+
+def official(iid: str, k: float, step: float = 0.01) -> list[dict[str, Any]]:
+    """An official daily yield to Thursday, moving by the 1-5 step cycle, and Friday's value
+    ``k`` steps from Thursday's (8 steps is a mover, 1 step is smaller than usual)."""
+    rows, v, d, n = [], 4.0, date(2026, 9, 1), 0
+    while d <= THU:
+        if is_business_day("XNYS", d):
+            rows.append(daily(iid, d, round(v, 6), **TSY))
+            v += (1 if n % 2 == 0 else -1) * CYCLE[n % 5] * step
+            n += 1
+        d += timedelta(days=1)
+    return [*rows, daily(iid, FRI, round(rows[-1]["value"] + k * step, 6), **TSY)]
+
+
+def _model(tmp_path: Path, *series: list[dict[str, Any]]) -> tuple[World, BriefModel]:
+    w = World(tmp_path)
+    w.observations([r for s in series for r in s])
+    return w, BriefModel.from_store(w.connect(), w.config, MON, MON_0700)
+
+
+def _row_of(m: BriefModel, iid: str) -> Any:
+    return next(r for r in m.rows() if r.instrument_id == iid)
+
+
+def test_one_sigma_per_move_on_every_surface(tmp_path: Path) -> None:
+    """For one market and one window, the hero, the strip and watchlist tag, the email (HTML and
+    text) and the templated note print the same sigma, with the same label and window."""
+    from app.components import panels
+
+    from deskbrief.report import note as note_mod
+    from deskbrief.report.html import render_html, render_text
+
+    _, m = _model(tmp_path, price("ES_F", -8, 6000.0, unit="index_pts"))
+    (es,) = m.movers
+    r = _row_of(m, "ES_F")
+    assert r.sigma is not None
+    assert r.change is not None
+    label = es.label
+    assert label == sigma_label(r.sigma, r.change)  # the ranking's sigma is the row's
+    window = "since previous NYSE close (13 Nov)"
+    assert label == f"{es.sigma:.1f}σ larger than usual for the move {window}"
+    hero = panels.chart_header(r, MON_0700)
+    ov = SimpleNamespace(sections=m.sections, movers=m.movers)
+    tag = panels.sigma_tag(panels.sigmas(ov)["ES_F"])  # type: ignore[arg-type]
+    email, text = render_html(m), render_text(m)
+    market = note_mod.markets(m, frozenset())["ES_F"]
+    for surface in (hero, tag, email, text):
+        assert label in surface
+        assert set(SIGMA.findall(surface)) == {f"{es.sigma:.1f}"}  # one value, everywhere
+    assert market.sigma == label
+    assert note_mod._sentence(market, "move_and_sigma")[0] == (
+        f"S&P futures fell {es.change_text.lstrip('−')}, {label}."
+    )
+
+
+def test_every_sigma_shown_names_its_window(tmp_path: Path) -> None:
+    """No sigma figure a reader sees stands alone: each is followed by size against usual and
+    the move it scores, in the hero (above or below usual) and the email."""
+    from app.components import panels
+
+    from deskbrief.report.html import render_html, render_text
+
+    _, m = _model(
+        tmp_path,
+        price("ES_F", -8, 6000.0, unit="index_pts"),
+        official("UST_2Y", 8),
+        price("GOLD_F", 1, 2000.0),  # a small move: below usual
+    )
+    heroes = [panels.chart_header(r, MON_0700) for r in m.rows() if r.sigma is not None]
+    assert len(heroes) == 3
+    assert any("smaller than usual" in h for h in heroes)
+    for s in [render_html(m), render_text(m), *heroes]:
+        n_sigma, n_labelled = len(SIGMA.findall(s)), len(re.findall(SIZE_LABEL, s))
+        assert n_sigma == n_labelled, s
+
+
+def test_a_sigma_below_zero_never_reads_as_a_direction(tmp_path: Path) -> None:
+    """A rise of a smaller size than usual (the walkthrough's positive change beside a negative
+    sigma): the hero says "smaller than usual" with the move's window, never a signed sigma
+    inside the change's pill, and the move gets no compact tag (it is not ranked)."""
+    from app.components import panels
+
+    _, m = _model(tmp_path, price("ES_F", 1, 6000.0, unit="index_pts"))
+    r = _row_of(m, "ES_F")
+    assert r.sigma is not None
+    assert r.sigma < 0
+    assert r.change_text.startswith("+")
+    hero = panels.chart_header(r, MON_0700)
+    want = f"{-r.sigma:.1f}σ smaller than usual for the move since previous NYSE close (13 Nov)"
+    assert f'<div class="db-ch-size">{want}</div>' in hero
+    assert not re.search(r"[−-]\d+\.\dσ", hero)
+    pill = hero.split('class="db-pill ', 1)[1].split('<div class="db-ch-size">', 1)[0]
+    assert "σ" not in pill
+    ov = SimpleNamespace(sections=m.sections, movers=m.movers)
+    assert panels.sigmas(ov) == {}  # type: ignore[arg-type]
+
+
+SAT = date(2026, 11, 14)
+SAT_1000 = et(SAT, "10:00")
+FRED_SPOT = {"source": "fred", "dataset": "series", "tier": 3}
+
+
+STOOQ = {"source": "stooq", "dataset": "daily", "tier": 3}
+
+
+def _cycle(iid: str, base: float, end: date, kw: dict[str, Any], skip: date | None = None,
+           ) -> list[dict[str, Any]]:  # fmt: skip
+    """Daily closes to ``end`` on the 1-5 step cycle (``skip``: one day left out)."""
+    rows, v, d, n = [], base, date(2026, 9, 1), 0
+    while d <= end:
+        if is_business_day("XNYS", d):
+            if d != skip:
+                rows.append(daily(iid, d, round(v, 6), **kw))
+            v *= 1 + (1 if n % 2 == 0 else -1) * CYCLE[n % 5] * 0.002
+            n += 1
+        d += timedelta(days=1)
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# the tearsheet's "Latest move" repeats the brief, never scores (PR #107 review round 5)
+# ---------------------------------------------------------------------------
+
+Case = tuple[World, Any, datetime]
+
+
+def _own_sigma(closes: list[float], unit: str, window: int) -> float | None:
+    """What scoring one series' own last move would print: the test's evidence that a case
+    tells a repeat from a rescore. The tearsheet never calls this maths."""
+    from deskbrief.checks.anomaly import daily_moves
+    from deskbrief.report.model import size_score
+
+    moves = daily_moves(np.asarray(closes, dtype=float), unit)
+    return size_score(float(moves[-1]), moves[:-1][-window:])
+
+
+def _brief(tmp_path: Path, rows: list[dict[str, Any]], iid: str, d: date, now: datetime) -> Case:
+    w = World(tmp_path)
+    w.observations(rows)
+    return w, _row_of(BriefModel.from_store(w.connect(), w.config, d, now), iid), now
+
+
+def _risk(case: Case) -> str:
+    from app.components import data, tearsheet
+
+    w, r, now = case
+    bars = data.build_bars(w.connect(), now, r.instrument_id, frozenset())
+    return tearsheet.risk_html(r, bars, w.config.checks.anomaly.window_days)
+
+
+def _latest(risk: str) -> str:
+    """The "Latest move" fact's value."""
+    fact = risk.split("<span>Latest move</span><b>", 1)[1]
+    return fact.split("</b></div>", 1)[0]
+
+
+def _scored_yield(tmp_path: Path, k: float = 8) -> Case:
+    """An official yield, Thu to Fri on a Monday (``k`` = 8 above usual, 1 below)."""
+    rows = [*official("UST_2Y", k), *official("UST_10Y", 1)]
+    return _brief(tmp_path, rows, "UST_2Y", MON, MON_0700)
+
+
+def _stitched_wti(tmp_path: Path) -> Case:
+    """WTI with FRED spot (tier 3) beside Yahoo futures history (tier 2), on a Saturday: the
+    dashboard's daily bars take the highest tier each day, so they mix spot and futures."""
+    futures, spot, v, d, n = [], [], 70.0, date(2026, 9, 1), 0
+    while d <= THU:
+        if is_business_day("XNYS", d):
+            futures.append(daily("WTI", d, round(v, 6), **YH))
+            if d <= WED:  # spot a little below the futures, two days behind
+                spot.append(daily("WTI", d, round(v * 0.97, 6), **FRED_SPOT))
+            v *= 1 + (1 if n % 2 == 0 else -1) * CYCLE[n % 5] * 0.002
+            n += 1
+        d += timedelta(days=1)
+    futures.append(daily("WTI", FRI, round(futures[-1]["value"] * (1 - 8 * 0.002), 6), **YH))
+    return _brief(tmp_path, [*futures, *spot], "WTI", SAT, SAT_1000)
+
+
+def _joined_spy(tmp_path: Path) -> Case:
+    """Yahoo and Stooq closes are like-for-like and Stooq has no Thursday, so on a Saturday the
+    brief measures Stooq's Friday close against Yahoo's Thursday close."""
+    yahoo = _cycle("SPY", 500.0, THU, YH)
+    fri = round(yahoo[-1]["value"] * (1 - 8 * 0.002), 6)
+    yahoo.append(daily("SPY", FRI, fri, unit="USD", **YH))
+    stooq = _cycle("SPY", 500.0, THU, {**STOOQ, "unit": "USD"}, skip=THU)
+    stooq.append(daily("SPY", FRI, round(fri * 1.003, 6), unit="USD", **STOOQ))
+    return _brief(tmp_path, [*yahoo, *stooq], "SPY", SAT, SAT_1000)
+
+
+def _sparse_baseline_spy(tmp_path: Path) -> Case:
+    """Stooq (tier 3) holds only a few recent SPY closes beside Yahoo's full history; on a
+    Saturday the brief measures Yahoo's Friday close against Stooq's Thursday close and
+    declines a sigma (too few values of the baseline's own series)."""
+    yahoo = _cycle("SPY", 500.0, THU, {**YH, "unit": "USD"})
+    yahoo.append(daily("SPY", FRI, round(yahoo[-1]["value"] * (1 - 8 * 0.002), 6), unit="USD",
+                       **YH))  # fmt: skip
+    stooq = [
+        daily("SPY", THU - timedelta(days=k), 500.5, unit="USD", **STOOQ) for k in (0, 1, 2, 3, 6)
+    ]
+    return _brief(tmp_path, [*yahoo, *stooq], "SPY", SAT, SAT_1000)
+
+
+def _no_move_yet_spy(tmp_path: Path) -> Case:
+    """Fri 07:00: SPY's latest value is Thursday's close, nothing newer."""
+    now = et(FRI, "07:00")
+    return _brief(tmp_path, _cycle("SPY", 500.0, THU, {**YH, "unit": "USD"}), "SPY", FRI, now)
+
+
+def _missing_middle(tmp_path: Path, iid: str = "ES_F", unit: str = "index_pts") -> Case:
+    """Yahoo's daily closes to Friday with Thursday's missing, on a Saturday: the brief has no
+    Thursday close to measure Friday from (``no_baseline``, no previous value)."""
+    rows = _cycle(iid, 500.0, THU, {**YH, "unit": unit}, skip=THU)
+    rows.append(daily(iid, FRI, round(rows[-1]["value"] * 0.98, 6), unit=unit, **YH))
+    return _brief(tmp_path, rows, iid, SAT, SAT_1000)
+
+
+def _quote_on_daily(tmp_path: Path, *, short: bool = False) -> Case:
+    """ES_F's Monday 06:58 quote against Friday's daily close; ``short`` keeps only the last
+    week of daily closes, too few for the brief to score."""
+    rows = price("ES_F", -8, 6000.0, unit="index_pts")
+    if short:
+        rows = [r for r in rows if r["interval"] != "1d" or r["as_of"] >= et(FRI - timedelta(7))]
+    return _brief(tmp_path, rows, "ES_F", MON, MON_0700)
+
+
+CASES = {
+    "scored yield": _scored_yield,
+    "stitched bars": _stitched_wti,
+    "joined series": _joined_spy,
+    "sparse baseline": _sparse_baseline_spy,
+    "no move yet": _no_move_yet_spy,
+    "missing middle session, future": _missing_middle,
+    "missing middle session, ETF": lambda p: _missing_middle(p, "SPY", "USD"),
+    "quote on a daily baseline": _quote_on_daily,
+    "quote on a short daily baseline": lambda p: _quote_on_daily(p, short=True),
+}
+
+
+def test_tearsheet_prints_the_briefs_sigma_with_the_briefs_label(tmp_path: Path) -> None:
+    """A scored row: the tearsheet's "Latest move" is the brief's number with the brief's own
+    label, the text the hero prints, and the note under it names the window."""
+    from app.components import panels
+
+    for k in (8, 1):  # above and below usual
+        case = _scored_yield(tmp_path / str(k), k)
+        r = case[1]
+        assert r.sigma is not None
+        label = sigma_label(r.sigma, r.change)
+        assert "(12 Nov)" in label  # Thu to Fri, the window the brief scored
+        risk = _risk(case)
+        assert f'<span class="db-val">{label}</span>' in _latest(risk)
+        assert f'<div class="db-ch-size">{label}</div>' in panels.chart_header(r, MON_0700)
+        assert "repeats the brief's σ" in risk
+        assert set(SIGMA.findall(risk)) == {f"{abs(r.sigma):.1f}"}
+
+
+@pytest.mark.parametrize(
+    ("build", "other"), [(_stitched_wti, "bars"), (_joined_spy, "last")], ids=["stitched", "joined"]
+)
+def test_tearsheet_repeats_the_briefs_sigma_where_one_series_would_score_another(
+    tmp_path: Path, build: Any, other: str
+) -> None:
+    """PR #107 review rounds 1 and 2: the stitched daily bars (FRED spot with Yahoo futures)
+    and one series' own last move (Stooq's Friday against Stooq's Wednesday) both score
+    differently from the brief. The tearsheet prints the brief's sigma and label."""
+    from app.components import data, panels
+
+    case = build(tmp_path)
+    w, r, now = case
+    assert r.sigma is not None
+    window = w.config.checks.anomaly.window_days
+    if other == "bars":  # the stitched daily bars
+        bars = data.build_bars(w.connect(), now, r.instrument_id, frozenset())
+        closes = bars["close"].tolist()
+    else:  # the last value's own series
+        key = series_key(r.change.last)
+        closes = [x.value for x in series_by_feed(w.connect(), 2 * window, now, keys={key})[key]]
+    z = _own_sigma(closes, "USD", window)
+    assert z is not None
+    assert size_text(z) != size_text(r.sigma)  # a rescore would print another sigma
+    label = sigma_label(r.sigma, r.change)
+    hero, risk = panels.chart_header(r, now), _risk(case)
+    assert f'<span class="db-val">{label}</span>' in _latest(risk)
+    assert f'<div class="db-ch-size">{label}</div>' in hero
+    assert set(SIGMA.findall(hero)) == set(SIGMA.findall(risk)) == {f"{r.sigma:.1f}"}
+
+
+def test_tearsheet_repeats_the_briefs_reason_when_it_declines_a_sigma(tmp_path: Path) -> None:
+    """PR #107 review round 4: the brief measures Yahoo's Friday close against Stooq's sparse
+    Thursday close and declines a sigma. The tearsheet prints the brief's reason; Yahoo's own
+    move, which would score, is never printed."""
+    from app.components import panels
+
+    case = _sparse_baseline_spy(tmp_path)
+    w, r, _ = case
+    assert r.change.previous is not None
+    assert (r.change.previous.source, r.change.last.source) == ("stooq", "yahoo")
+    assert r.change.rankable
+    assert r.sigma is None
+    assert "fewer than" in r.sigma_note
+    yahoo = [x["value"] for x in _cycle("SPY", 500.0, THU, {**YH, "unit": "USD"})]
+    own = _own_sigma([*yahoo, round(yahoo[-1] * (1 - 8 * 0.002), 6)], "USD",
+                     w.config.checks.anomaly.window_days)  # fmt: skip
+    assert own is not None  # what a rescore of Yahoo's own move would print
+    latest = _latest(_risk(case))
+    assert latest == f'<span class="db-unavailable">{escape(r.sigma_note)}</span>'
+    hero = panels.chart_header(r, SAT_1000)
+    assert escape(r.sigma_note) in hero
+    assert not SIGMA.findall(hero)
+
+
+@pytest.mark.parametrize(
+    ("iid", "unit"), [("ES_F", "index_pts"), ("SPY", "USD")], ids=["future", "etf"]
+)
+def test_tearsheet_never_scores_across_a_missing_session(
+    tmp_path: Path, iid: str, unit: str
+) -> None:
+    """PR #107 review round 5: Thursday's close is missing, so the brief has no baseline for
+    Friday's close (``no_baseline``, no previous value) and shows no sigma. The tearsheet
+    prints the brief's reason (the change's own note, or "not scored by the brief" when it
+    gives none), never a Wednesday-to-Friday move scored against one-session moves."""
+
+    case = _missing_middle(tmp_path, iid, unit)
+    w, r, _ = case
+    assert r.change.status == "no_baseline"
+    assert r.change.previous is None
+    assert r.sigma is None
+    assert r.sigma_note is None
+    window = w.config.checks.anomaly.window_days
+    closes = [x["value"] for x in _cycle(iid, 500.0, THU, {**YH, "unit": unit}, skip=THU)]
+    assert _own_sigma([*closes, closes[-1] * 0.98], unit, window) is not None  # a rescore's sigma
+    why = r.change.note or "not scored by the brief"
+    if iid == "ES_F":
+        assert "a future is never compared with another series" in why
+    latest = _latest(_risk(case))
+    assert latest == f'<span class="db-unavailable">{escape(why)}</span>'
+    assert "σ" not in _risk(case)
+
+
+@pytest.mark.parametrize("short", [False, True], ids=["scored", "not scored"])
+def test_tearsheet_repeats_the_brief_for_a_quote_on_a_daily_baseline(
+    tmp_path: Path, short: bool
+) -> None:
+    """PR #107 review round 5 (planner ruling 5): ES_F's Monday quote against Friday's close.
+    Where the brief scores it, the tearsheet prints the brief's sigma and label; where it does
+    not (too few daily closes), the brief's reason. Never the baseline's own Thu-to-Fri move."""
+    from app.components import panels
+
+    case = _quote_on_daily(tmp_path, short=short)
+    r = case[1]
+    assert r.change.previous is not None
+    assert r.change.previous.interval == "1d"
+    assert r.change.last.interval == "tick"
+    latest = _latest(_risk(case))
+    if short:
+        assert r.sigma is None
+        assert "fewer than" in r.sigma_note
+        assert latest == f'<span class="db-unavailable">{escape(r.sigma_note)}</span>'
+    else:
+        assert r.sigma is not None
+        label = sigma_label(r.sigma, r.change)
+        assert f'<span class="db-val">{label}</span>' in latest
+        assert f'<div class="db-ch-size">{label}</div>' in panels.chart_header(r, MON_0700)
+
+
+def test_no_move_yet_says_so_and_shows_no_sigma(tmp_path: Path) -> None:
+    """PR #107 review round 5: at Fri 07:00 SPY has no value newer than Thursday's close. The
+    brief shows no sigma, so neither does the tearsheet: never yesterday's close-to-close."""
+    from app.components import panels
+
+    case = _no_move_yet_spy(tmp_path)
+    r, now = case[1], case[2]
+    assert r.change.status == "no_move_yet"
+    assert r.sigma is None
+    risk = _risk(case)
+    assert _latest(risk) == '<span class="db-unavailable">no move since the last close yet</span>'
+    assert "σ" not in risk
+    assert "σ" not in panels.chart_header(r, now)
+
+
+def test_the_tearsheet_never_calls_the_sigma_maths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #107 review round 5: the tearsheet repeats the brief and never scores. It imports
+    none of the scoring, and with every scoring function made to raise it still renders the
+    latest move of every case, each as the brief says it."""
+    from app.components import tearsheet
+
+    from deskbrief.checks import anomaly
+    from deskbrief.report import model
+
+    banned = {"size_score", "_scores", "_sigma_history", "daily_moves", "MIN_MOVES",
+              "last_close_sigma", "series_by_feed", "scored_feed", "brief_feed"}  # fmt: skip
+    assert not banned & set(vars(tearsheet))
+    cases = {name: build(tmp_path / str(i)) for i, (name, build) in enumerate(CASES.items())}
+
+    def boom(*_: object, **__: object) -> None:
+        raise AssertionError("the tearsheet scored a move")
+
+    for mod, names in ((model, ("size_score", "_scores", "_sigma_history", "daily_moves")),
+                       (anomaly, ("daily_moves",))):  # fmt: skip
+        for name in names:
+            monkeypatch.setattr(mod, name, boom)
+    for name, case in cases.items():
+        r = case[1]
+        latest = _latest(_risk(case))
+        if r.sigma is not None:
+            assert sigma_label(r.sigma, r.change) in latest, name
+        else:
+            assert "σ" not in latest, name

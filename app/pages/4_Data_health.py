@@ -1,6 +1,7 @@
 """Data health (spec 10.3 page 4, P-022 template since T59): is anything wrong with the data?
 
-Five blocks: the headline counts, what needs attention in the latest run (each check type one
+Five blocks: the headline counts (``query.health_summary``, the count Markets' "n/m checks
+pass" reads: P-026), what needs attention in the latest run (each check type one
 tab away), freshness over the last 7 days, corrections and quarantine (one tab each), and
 the page footer with the display mode and the glyph legend.
 
@@ -34,7 +35,8 @@ from app.components import kit as _kit  # noqa: E402
 from app.components.values import Provenance, value_cell  # noqa: E402
 
 from deskbrief.config import Config  # noqa: E402
-from deskbrief.query import latest_check_run  # noqa: E402
+from deskbrief.query import health_summary, latest_check_run  # noqa: E402
+from deskbrief.report.model import CheckCounts, check_counts  # noqa: E402
 from deskbrief.timeutil import to_et  # noqa: E402
 
 ctx = _kit.context("Data health")
@@ -66,6 +68,16 @@ def _last_run(
     with data.shared_connection(_config) as conn:
         ref = latest_check_run(conn, _now)
     return None if ref is None else (ref.target_date, ref.run_id, ref.started_at)
+
+
+@st.cache_data(ttl=data.DATA_CACHE_TTL_SECONDS, show_spinner=False)
+def _counts(_config: Config, where: str, day: date, ver: str, _now: datetime) -> CheckCounts:
+    """The headline counts of the latest run (P-026, T68): ``query.health_summary`` through
+    ``report.model.check_counts``, the very count Markets' "n/m checks pass" reads, so the
+    two never differ (a cross-check counts once, never again as its ``consistency`` copy in
+    ``dq_results``; skips are not counted). ``where`` and ``ver`` only key the cache."""
+    with data.shared_connection(_config) as conn:
+        return check_counts(health_summary(conn, day, as_of=_now))
 
 
 def start_time(day: date, started: datetime | None) -> str:
@@ -117,10 +129,14 @@ if last is not None and not dq.empty:
         started = started if latest_run == ref_run else None
         run_label = run_name(day, started, ctx.today)
         attention_note = f"Latest run {day:%a %d %b}{start_time(day, started)} · {latest_run}"
-counts = today["status"].value_counts() if not today.empty else pd.Series(dtype=int)
-n_fail, n_warn = int(counts.get("fail", 0)), int(counts.get("warn", 0))
-n_pass = int(counts.get("pass", 0))
-ran = not today.empty
+# the headline tiles count what Markets counts (P-026): the latest run's checks, each once
+counts = (
+    _counts(ctx.config, _kit.where_key(ctx.config), last[0], _kit.version(ctx.config), ctx.now)
+    if last is not None
+    else CheckCounts(0, 0, 0)
+)
+n_fail, n_warn, n_pass = counts.failed, counts.warned, counts.passed
+ran = counts.total > 0
 
 # --- block 1: the answer first ---
 st.markdown(
@@ -142,7 +158,7 @@ st.markdown(
                 "Passing",
                 str(n_pass),
                 "ok" if n_pass else "muted",
-                f"of {len(today)} results" if ran else "no results yet",
+                f"of {counts.total} checks" if ran else "no results yet",
             ),
             ("Corrections, 14 days", str(len(rev)), "muted", "values a source revised"),
             (

@@ -204,7 +204,7 @@ def test_tearsheet_weekly_negative_series_never_crashes(model: BriefModel, store
 
     row = rows_of(model)["NFCI"]
     bars = data.build_bars(connect(store, wconfig), AT, "NFCI", frozenset({1}))
-    html = tearsheet.risk_html(row, bars)
+    html = tearsheet.risk_html(row, bars, 30)
     assert "weekly series: needs daily values" in html
     assert "Max drawdown" not in html  # a % drawdown of a level that crosses zero is meaningless
     assert "Range, 2 weeks" in html
@@ -217,6 +217,6 @@ def test_tearsheet_daily_level_moves_in_points(model: BriefModel, store, wconfig
 
     row = rows_of(model)["USD_BROAD"]
     bars = data.build_bars(connect(store, wconfig), AT, "USD_BROAD", frozenset({1}))
-    html = tearsheet.risk_html(row, bars)
+    html = tearsheet.risk_html(row, bars, 30)
     assert "not computed for a level series" in html
     assert tearsheet.horizons(row, bars)[0].label == "1D"

@@ -447,7 +447,7 @@ def test_every_store_cache_is_keyed_on_the_data_version(path: Path) -> None:
             continue
         assert "DATA_CACHE_TTL_SECONDS" in ttl, (name, ttl)
     if path.name == "4_Data_health.py":
-        assert [n for _, n, _ in found] == ["_dq", "_last_run", "_fallback_fetches"]
+        assert [n for _, n, _ in found] == ["_dq", "_last_run", "_counts", "_fallback_fetches"]
         assert "open_connection" not in src  # the shared connection (T56)
 
 
@@ -609,10 +609,45 @@ def test_data_health_on_a_saturday_names_the_latest_runs_day(run_page: RunPage, 
     t = markup(at)
     kpi = _health_kpis(t)
     assert kpi["Failing"] == ("0", "checks in the Fri 06:55 run")
-    assert kpi["Passing"] == ("1", "of 1 results")  # Friday's fresh_a pass only
+    # Friday's fresh_a and its es_vs_yahoo cross-check, counted as Markets counts (P-026)
+    assert kpi["Passing"] == ("2", "of 2 checks")
     assert "Latest run Fri 13 Nov 06:55 · RUN1" in t
     assert "no run today yet" not in t
     assert "range_spy" not in text(at)  # Monday's failing check is in the future
+
+
+def _mirrored_crosschecks(w: World) -> None:
+    """Monday cross-checks that fail, warn and pass, each mirrored into ``dq_results`` as the
+    ``consistency`` copy the runner writes (spec §7.2)."""
+    w.xchecks(MON, [("pair_a", "fail", 12.0), ("pair_b", "warn", 6.0), ("pair_c", "pass", 1.0)],
+              mirror=True)  # fmt: skip
+
+
+@pytest.mark.parametrize("mode", ["hosted", "local"])
+def test_data_health_tiles_and_markets_count_the_same_checks(run_page: RunPage, mode: str) -> None:
+    """P-026 (T68): Markets' "n/m checks pass (x fail, y warn)" and Data health's Failing,
+    Warnings and Passing tiles count the same results of the latest run, through
+    ``query.health_summary``: fails, warns and passes in DQ and cross-checks, and a cross-check's
+    ``consistency`` copy never counted a second time (the raw DQ rows would count it)."""
+    import os
+
+    from app.components import data
+
+    from deskbrief.config import load_config
+
+    at = run_page("health", mode, setup=_mirrored_crosschecks)
+    assert not at.exception
+    kpi = _health_kpis(markup(at))
+    snap = data.build_snapshot(load_config(os.environ["DESKBRIEF_CONFIG"]), os.environ, MON_0700)
+    m = re.fullmatch(r"(\d+)/(\d+) checks pass \((\d+) fail, (\d+) warn\)", snap.model.health.text)
+    assert m is not None, snap.model.health.text
+    passed, total, failed, warned = m.groups()
+    assert kpi["Failing"][0] == failed
+    assert kpi["Warnings"][0] == warned
+    assert kpi["Passing"] == (passed, f"of {total} checks")
+    # DQ: fresh_a pass, fresh_b warn, range_spy fail; cross-checks: spy_vs_es warn,
+    # es_vs_yahoo pass, pair_a fail, pair_b warn, pair_c pass (one skip, not counted)
+    assert (passed, warned, failed, total) == ("3", "3", "2", "8")
 
 
 def test_data_health_on_a_run_day_names_todays_run(run_page: RunPage) -> None:

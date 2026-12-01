@@ -560,20 +560,22 @@ def test_sigma_tags_mark_unusual_moves_on_watchlist_rows() -> None:
 
     from app.components import panels
 
-    from deskbrief.report.model import Notable
-
+    label = "3.4σ larger than usual for the move since previous official value (13 Nov)"
+    ten = SimpleNamespace(instrument_id="UST_10Y", change=None)
     ov = SimpleNamespace(
-        sections=[],
-        moves=(
-            Notable("move", "10Y fell 12bp; the move is 3.4σ of its 60-day moves", "UST_10Y"),
-            Notable("move", "no sigma here", "SPY"),
+        sections=[SimpleNamespace(rows=(ten,))],
+        # the one ranking (BriefModel.movers); a mover with no row on the page gets no tag
+        movers=(
+            SimpleNamespace(instrument_id="UST_10Y", sigma=3.4, change_text="−12bp", label=label),
+            SimpleNamespace(instrument_id="SPY", sigma=3.1, change_text="+1%", label=label),
         ),
     )
     sigs = panels.sigmas(ov)  # type: ignore[arg-type]
-    assert sigs == {"UST_10Y": ("3.4σ", ov.moves[0].text)}
+    assert sigs == {"UST_10Y": ("3.4σ", f"10Y −12bp: {label}")}
     tag = panels.sigma_tag(sigs["UST_10Y"])
     assert '<span class="db-sig">3.4σ' in tag
-    assert "unusual move: 10Y fell 12bp" in tag  # the report's sentence, for screen readers
+    # P-026: the screen-reader text is the size label with its window, as the email prints it
+    assert f"moved more than usual: 10Y −12bp: {label}" in tag
 
 
 def test_layout_chart_card_header_controls_and_horizons(run_home: Run) -> None:
@@ -890,20 +892,23 @@ def test_every_figure_of_a_proxy_shows_proxy(run_home: Run, mode: str) -> None:
         assert "proxy" in _aria(f)[0]
 
 
-def _with_move(monkeypatch: pytest.MonkeyPatch, iid: str, text: str) -> None:
-    """Inject one notable move into the overview (the synthetic store is too short for the
-    report's own anomaly scoring)."""
+def _with_move(monkeypatch: pytest.MonkeyPatch, iid: str, sigma: float, label: str) -> None:
+    """Inject one mover into the overview (the synthetic store is too short for the report's
+    own anomaly scoring)."""
     import dataclasses
+    from types import SimpleNamespace
 
     from app.components import data
-
-    from deskbrief.report.model import Notable
 
     real = data.overview
 
     def overview(*args: object, **kw: object) -> object:
         ov = real(*args, **kw)  # type: ignore[arg-type]
-        return dataclasses.replace(ov, moves=(Notable("move", text, iid), *ov.moves))
+        rows = {r.instrument_id: r for s in ov.sections for r in s.rows}
+        m = SimpleNamespace(
+            instrument_id=iid, sigma=sigma, change_text=rows[iid].change_text, label=label
+        )
+        return dataclasses.replace(ov, movers=(m, *ov.movers))
 
     monkeypatch.setattr(data, "overview", overview)
 
@@ -911,12 +916,14 @@ def _with_move(monkeypatch: pytest.MonkeyPatch, iid: str, text: str) -> None:
 def test_home_shows_a_sigma_tag_on_the_watchlist_row(
     run_home: Run, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _with_move(monkeypatch, "UST_10Y", "UST_10Y fell 3bp; the move is 3.4σ of its usual moves")
+    label = "3.4σ larger than usual for the move since previous official value (13 Nov)"
+    _with_move(monkeypatch, "UST_10Y", 3.4, label)
     text = page(by_group(run_home("hosted")))
     row = next(r for r in re.findall(ROW, text, flags=re.S) if 'data-db-id="UST_10Y"' in r)
     assert '<span class="db-sig">3.4σ' in row
     sr = row.split('class="db-sig"', 1)[1]
-    assert "10Y fell 3bp" in sr
+    assert f": {label}" in sr  # P-026: size with its window, for screen readers
+    assert label in row.split('class="db-sig"', 1)[0]  # and in the row's hover
     assert "UST_10Y" not in sr  # the display name, never the raw id
     others = [r for r in re.findall(ROW, text, flags=re.S) if 'data-db-id="UST_10Y"' not in r]
     assert not any("db-sig" in r for r in others)
@@ -929,8 +936,6 @@ def test_no_sigma_tag_for_a_move_across_a_gap() -> None:
 
     from app.components import panels
 
-    from deskbrief.report.model import Notable
-
     def row(iid: str, prev: datetime) -> SimpleNamespace:
         last = SimpleNamespace(as_of=datetime(2026, 11, 16, 15, tzinfo=UTC))
         return SimpleNamespace(
@@ -942,14 +947,14 @@ def test_no_sigma_tag_for_a_move_across_a_gap() -> None:
     normal = row("UST_2Y", datetime(2026, 11, 13, 15, tzinfo=UTC))  # the Friday before
     ov = SimpleNamespace(
         sections=[SimpleNamespace(rows=(gapped, normal))],
-        moves=(
-            Notable("move", "UST_10Y is 4.0σ", "UST_10Y"),
-            Notable("move", "UST_2Y is 3.1σ", "UST_2Y"),
+        movers=(
+            SimpleNamespace(instrument_id="UST_10Y", sigma=4.0, change_text="+9bp", label="x"),
+            SimpleNamespace(instrument_id="UST_2Y", sigma=3.1, change_text="+8bp", label="y"),
         ),
     )
     sigs = panels.sigmas(ov)  # type: ignore[arg-type]
     assert "UST_10Y" not in sigs
-    assert sigs["UST_2Y"] == ("3.1σ", "2Y is 3.1σ")
+    assert sigs["UST_2Y"] == ("3.1σ", "2Y +8bp: y")
 
 
 def test_known_limits_describe_the_v2_layout() -> None:

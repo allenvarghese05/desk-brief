@@ -13,7 +13,8 @@ JSON schema: an ordered list of up to ``MAX_ITEMS`` picks ``{market_id, show}`` 
 * renders each sentence from fixed templates with the brief's exact display strings: the
   brief's display name, the change without its sign after a verb chosen from the sign and the
   market's kind (prices, yields and the rest rose/fell; credit spreads widened/narrowed; the
-  2s10s curve steepened/flattened; a zero change "was unchanged"), the level and the sigma.
+  2s10s curve steepened/flattened; a zero change "was unchanged"), the level and the sigma (as
+  size against usual with its window, the email's own label: P-026).
 
 No text of the reply reaches the output: a reply string is only ever looked up as an id, and an
 id is shown as the brief's display name. "Every number matches the stored data (n of n)" counts
@@ -86,7 +87,10 @@ class Market:
     kind: str  # price | spread | curve: decides the verb
     change: str  # the brief's signed change ("−1.6%", "+27bp"); "" when there is none
     level: str  # the brief's value ("6,012.25", "4.15%")
-    sigma: str | None  # "3.6σ" for a mover (ranked, at or above the warn level); else None
+    # sigma as size with its window for a mover (ranked, at or above the warn level), as the
+    # email prints it (P-026): "3.6σ larger than usual for the move since previous NYSE close
+    # (19 Nov)"; else None
+    sigma: str | None
     check: bool = False  # named in Check before using (the movers' and snapshot's "check")
     when: str = ""  # a dated move's period ("as of Thu", "on the week to 10 Nov"); "" if live
 
@@ -200,7 +204,7 @@ def markets(model: BriefModel, hidden: Collection[int]) -> dict[str, Market]:
                 market_kind(m.instrument_id, m.name),
                 m.change_text,
                 m.value_text,
-                f"{m.sigma:.1f}σ",
+                m.label,
                 m.instrument_id in flagged,
                 _when(rows[m.instrument_id]),
             )
@@ -362,7 +366,7 @@ def _sentence(k: Market, show: str) -> tuple[str, int]:
         text, n = f"{k.label} {_moved(k)} {at} {k.level}", n + 1
         text += f" {k.when}." if k.when else "."
     elif show == "move_and_sigma":
-        text, n = f"{k.label} {_said(k)}, a {k.sigma} day.", n + 1
+        text, n = f"{k.label} {_said(k)}, {k.sigma}.", n + 1
     else:
         text = f"{k.label} {_said(k)}."
     return _cap(text), 0 if k.check else n
