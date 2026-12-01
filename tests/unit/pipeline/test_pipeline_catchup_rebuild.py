@@ -317,7 +317,10 @@ def test_rebuild_skips_raw_of_unknown_sources_and_failed_fetches(tmp_path: Path)
 def test_rebuild_from_date_carries_older_partitions_over(tmp_path: Path) -> None:
     env = make_env(tmp_path, [FakeSource("stooq")])
     run_job(env, JobKind.MORNING, target_date=MONDAY, trigger=Trigger.MANUAL)
-    m = run_rebuild(env, from_date=date(2026, 12, 1))  # later than all raw: nothing re-parsed
+    # FakeSource stamps raw with the real clock, so "later than all raw" must follow today, not a
+    # fixed date (a fixed 2026-12-01 stopped being later on that day).
+    after_all_raw = datetime.now(UTC).date() + timedelta(days=2)
+    m = run_rebuild(env, from_date=after_all_raw)  # nothing re-parsed
     assert m.status is RunStatus.OK
     assert current_clean_version(env.store) == "v2"
     assert len(obs_keys(env, "v2")) == 1  # carried over byte-for-byte
