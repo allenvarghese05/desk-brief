@@ -27,12 +27,15 @@ value that may be negative, e.g. NFCI), ``contracts`` (futures contracts; a net 
 be negative). Fields: ``level`` = an index value that is neither a price nor a rate;
 ``net_position`` = net speculative position; ``open_interest`` = open interest.
 
-Two tables are not observation tables (P-024, card T64): ``events`` (Today's scheduled releases
-and auctions) and ``filings`` (SEC EDGAR filings, Form 4 trades and 13F holder changes per
-instrument). Neither feeds ``obs_all``/``obs_latest``, the checks, sigma or the change ranking.
-Both are re-fetched each run, and a later fetch may no longer contain a key an earlier one had
-(a rescheduled release, a re-parse with fewer facts). So the newest run *replaces* a whole scope
-(``REPLACE_SCOPE``) rather than single keys; every reader goes through :func:`current_rows`.
+Three tables are not observation tables: ``events`` (Today's scheduled releases and auctions)
+and ``filings`` (SEC EDGAR filings, Form 4 trades and 13F holder changes per instrument), both
+P-024 / card T64, and ``futures_contracts`` (P-027 / card T73, below). None feeds
+``obs_all``/``obs_latest``, the checks, sigma, the change ranking or the Excel workbook.
+
+``events`` and ``filings`` are re-fetched each run, and a later fetch may no longer contain a
+key an earlier one had (a rescheduled release, a re-parse with fewer facts). So the newest run
+*replaces* a whole scope (``REPLACE_SCOPE``) rather than single keys; every reader goes through
+:func:`current_rows`.
 Writer rules:
 
 * within one run a natural key (``EVENTS_NATURAL_KEY`` / ``FILINGS_NATURAL_KEY``) appears once;
@@ -50,6 +53,16 @@ by newer ones, so readers filter by date (Form 4 by ``filed_date`` within
 ``filings.insider_days``; 13F by the latest ``period``; the latest 10-Q/10-K by ``filed_date``).
 
 ``filings`` units: ``shares`` in shares, ``price`` in USD per share, ``value_usd`` in USD.
+
+``futures_contracts`` (P-027, card T73) records, per fetch, which dated contract a continuous
+futures symbol stood for: ``contract`` is the code the source gave, or null when it gave none
+(an empty string is rejected). The code is a fact about the fetch, not about a bar: a history
+fetch stores the last days' bars again on every run, so a column on ``observations`` would stamp
+today's code on bars of the previous contract. The table is **append-only history**: it has no
+``REPLACE_SCOPE`` and no :func:`current_rows` rule, every run's rows are kept, and readers judge
+the contract in force point-in-time from ``ingested_at`` (card T74). Its key
+(``FUTURES_CONTRACTS_NATURAL_KEY``, one row per instrument per fetch) is checked unique within
+each written frame; a writer writes each fetch's rows once.
 """
 
 from __future__ import annotations
@@ -319,6 +332,18 @@ TABLES: dict[str, dict[str, str]] = {
         "run_id": "str",
         "ingested_at": "ts",
     },
+    # P-027 / T73: the dated contract behind a continuous futures symbol, one row per
+    # instrument per fetch. Append-only history (no REPLACE_SCOPE).
+    "futures_contracts": {
+        "instrument_id": "str",
+        "source": "str",
+        "dataset": "str",  # the fetch's dataset, as in events and filings
+        "symbol": "str",  # the continuous symbol the source was asked for
+        "contract": "str?",  # the dated contract code the source names; null when it gives none
+        "fetch_id": "str",
+        "run_id": "str",
+        "ingested_at": "ts",  # RawResponse.responded_at of the fetch
+    },
 }
 
 _NONNEG_INT = {
@@ -350,6 +375,7 @@ _EXTRA_CHECKS: dict[str, list[pa.Check]] = {
     "shares": [pa.Check.ge(0)],
     "price": [pa.Check.ge(0)],
     "value_usd": [pa.Check.ge(0)],
+    "contract": [pa.Check.str_length(min_value=1)],
 }
 
 #: Natural key of an observation; multiple ingested versions of a key are revisions.
@@ -368,6 +394,10 @@ EVENTS_NATURAL_KEY: tuple[str, ...] = ("source", "dataset", "event_id")
 
 #: Key of a filing row (``filings``), unique within one run. Readers use :func:`current_rows`.
 FILINGS_NATURAL_KEY: tuple[str, ...] = ("instrument_id", "accession", "seq")
+
+#: Key of a ``futures_contracts`` row: one row per instrument per fetch. Append-only history, so
+#: this is not a replace scope; every run's rows are kept.
+FUTURES_CONTRACTS_NATURAL_KEY: tuple[str, ...] = ("instrument_id", "fetch_id")
 
 #: The unit one run replaces as a whole (P-024 review B1): the newest run that wrote a scope
 #: is its only current version, so keys a later fetch dropped do not linger.
@@ -523,6 +553,11 @@ def _plan_flag_on_trades_only(df: pd.DataFrame) -> pd.Series:
     return ~df["plan_10b5_1"].astype(bool) | (df["row_kind"] == "insider_trade")
 
 
+def _futures_key_unique(df: pd.DataFrame) -> pd.Series:
+    """``FUTURES_CONTRACTS_NATURAL_KEY`` appears once per frame."""
+    return ~df.duplicated(subset=list(FUTURES_CONTRACTS_NATURAL_KEY), keep=False)
+
+
 #: Cross-column (row-wise) rules, P-024 review round 1.
 _FRAME_CHECKS: dict[str, list[pa.Check]] = {
     "events": [
@@ -535,6 +570,9 @@ _FRAME_CHECKS: dict[str, list[pa.Check]] = {
         pa.Check(_thirteen_f_period, error="13F rows need period (the as-of quarter end)"),
         pa.Check(_plan_flag_on_trades_only, error="plan_10b5_1 only on insider_trade rows"),
         pa.Check(_amends_only_from_amendments, error="amends_accession only on an /A form"),
+    ],
+    "futures_contracts": [
+        pa.Check(_futures_key_unique, error="(instrument_id, fetch_id) must be unique"),
     ],
 }
 
@@ -565,6 +603,7 @@ RUNS_SCHEMA = TABLE_SCHEMAS["runs"]
 SCORECARD_SCHEMA = TABLE_SCHEMAS["scorecard_daily"]
 EVENTS_SCHEMA = TABLE_SCHEMAS["events"]
 FILINGS_SCHEMA = TABLE_SCHEMAS["filings"]
+FUTURES_CONTRACTS_SCHEMA = TABLE_SCHEMAS["futures_contracts"]
 
 
 def columns(table: str) -> tuple[str, ...]:

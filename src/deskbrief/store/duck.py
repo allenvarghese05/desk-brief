@@ -22,6 +22,10 @@ morning run). ``scorecard_daily`` is overwritten in place, so its view still rea
 ``source_log``, ``dq``,   plain unions of the corresponding tables (``dq_results``,
 ``xchecks``, ``runs``,    ``crosscheck_results``, ``scorecard_daily``)
 ``scorecard``
+``futures_contracts``     every row of ``futures_contracts`` (P-027): the dated contract each
+                          fetch recorded for a continuous future. Append-only history, never
+                          part of ``obs_*``; readers filter by ``ingested_at`` to read it
+                          point-in-time (card T74)
 ``dim_instrument``,       small tables built from ``config.yaml`` (not views, so they carry
 ``dim_feed``,             no file dependency)
 ``dim_group``
@@ -60,6 +64,7 @@ TABLE_VIEWS: dict[str, str] = {
     "xchecks": "crosscheck_results",
     "runs": "runs",
     "scorecard": "scorecard_daily",
+    "futures_contracts": "futures_contracts",  # P-027 / T73: not an observation view
 }
 
 #: fields that count as "the day's value" in ``daily_close`` (priority order)
