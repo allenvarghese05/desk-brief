@@ -119,3 +119,32 @@ second (https://www.sec.gov/os/accessing-edgar-data). The brief links each filin
 `checks/table_freshness.py` (`freshness_tables`) covers `edgar/company` and `edgar/holders` when
 the source is enabled and configured: the newest run in which every fetch of the dataset was
 complete must be from the latest XNYS session whose 07:00 ET has passed.
+
+## Lookups (T75, P-028)
+
+The dashboard's Look up page (`app/pages/7_Look_up.py`, service in `src/deskbrief/lookup.py`)
+uses this source live, on demand, for any company on the SEC's list. Nothing it fetches is
+stored, and it runs in no job.
+
+| What | URL | How often |
+|---|---|---|
+| Ticker list (ticker, CIK, name, exchange) | `www.sec.gov/files/company_tickers_exchange.json` | at most once a day per dashboard process (day cache); after a failure, not again for 5 minutes |
+| Submissions of the company looked up | `data.sec.gov/submissions/CIK##########.json` (the list's CIK) | once per new lookup; a result is kept for an hour per display mode and ticker |
+
+- **At most two SEC requests per new lookup**: the submissions, plus the ticker list when its
+  day cache is cold. That count is before the shared HTTP client's own retries
+  (`sources.edgar.retries: 2`): a request that fails with a 5xx or 429 can be sent up to three
+  times. A result in which a source failed is not cached, so the next search asks again.
+- **Throttle**: a dashboard session makes at most 10 new lookups a minute; cached results don't
+  count. Every session shares one HTTP client, so the `rate_per_min: 300` limiter covers them
+  all.
+- **Requests are built from the list**, never from typed text: the CIK in the submissions URL is
+  the list's. Typed text must be letters and digits with `-` or `.` between share-class parts
+  (matched case-insensitively, `.` read as the SEC's `-`); anything else is refused before any
+  request.
+- **User-Agent**: the variable named by `user_agent_env`, in `secret_headers` only, as for the
+  morning fetch. Without it, or with `edgar` disabled, the page says so and fetches nothing.
+- **What is shown**: name, exchange and CIK from the list, and the 20 most recent filings (form,
+  filed date, period, a link to the filing index). No Form 4 or 13F documents are read, so a
+  lookup shows no insider or holder lines. A company in `filings.companies` is not looked up: the
+  page opens its tearsheet and Company section instead.
