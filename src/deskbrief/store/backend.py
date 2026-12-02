@@ -20,11 +20,18 @@ runs                ``target_date`` of the run
 scorecard_daily     the ET date being scored
 events              ET date of ``ingested_at`` (the fetch, not the event date)
 filings             ET date of ``ingested_at`` (the fetch, not the filing date)
+futures_contracts   ET date of ``ingested_at`` (the fetch)
 ==================  ==========================================================
 
 ``events`` and ``filings`` (P-024, card T64) live under ``derived/``, not ``clean/``: they are
 not observations, a clean rebuild does not re-parse them, and every run re-fetches them, so they
 must not move with ``clean/_CURRENT``. Partitioning by the fetch date keeps one file per run.
+
+``futures_contracts`` (P-027, card T73) lives under ``derived/`` too. It is append-only history:
+each fetch records which dated contract a continuous futures symbol stood for, and that code
+cannot be fetched again later. A rebuild writes a new ``clean/`` version of observations only
+(re-parsed from raw), so under ``clean/`` this table would lose its whole code history at every
+rebuild.
 
 ``as_of`` semantics (also documented in ``deskbrief.schemas``): ``tick`` = the trade/quote
 instant; ``1m`` = bar **start** instant; ``1d`` = 00:00 America/New_York on the reference
@@ -105,6 +112,9 @@ TABLE_LAYER: dict[str, str] = {
     "runs": DERIVED_PREFIX,
     "events": DERIVED_PREFIX,  # P-024 / T64: Today's calendar (not an observation table)
     "filings": DERIVED_PREFIX,  # P-024 / T64: SEC EDGAR facts (not an observation table)
+    # P-027 / T73: contract behind each continuous future; append-only, so it must survive a
+    # rebuild's clean/_CURRENT flip
+    "futures_contracts": DERIVED_PREFIX,
 }
 
 #: Tables written as one file per date (overwritten), not one file per run.
