@@ -72,7 +72,9 @@ def test_router_registers_every_page_in_the_top_bar(monkeypatch: pytest.MonkeyPa
     at = AppTest.from_file(str(HOME), default_timeout=60).run()
     assert seen["kwargs"]["position"] == "top"  # no sidebar page list
     pages = {p["page_name"]: p for p in at._registered_pages.values()}
-    assert list(pages) == ["Markets", "Macro", "Cross checks", "Data health", "Sources", "Runs"]
+    assert list(pages) == [
+        "Markets", "Macro", "Cross checks", "Data health", "Sources", "Runs", "Look up",
+    ]  # fmt: skip
     # the old multipage URLs, so bookmarks keep working
     assert {n: p["url_pathname"] for n, p in pages.items()} == {
         "Markets": "",
@@ -81,6 +83,7 @@ def test_router_registers_every_page_in_the_top_bar(monkeypatch: pytest.MonkeyPa
         "Data health": "Data_health",
         "Sources": "Sources",
         "Runs": "Runs",
+        "Look up": "Look_up",  # T75
     }
     assert pages["Markets"]["script_path"].endswith("app/views/markets.py")
     files = sorted(p["script_path"].rsplit("/", 1)[-1] for p in pages.values())
@@ -90,6 +93,7 @@ def test_router_registers_every_page_in_the_top_bar(monkeypatch: pytest.MonkeyPa
         "4_Data_health.py",
         "5_Sources.py",
         "6_Runs.py",
+        "7_Look_up.py",
         "markets.py",
     ]
 
@@ -160,7 +164,7 @@ def test_deep_link_opens_the_instrument(run_home: Run) -> None:
 
 @pytest.mark.parametrize(
     "file", ["pages/2_Macro.py", "pages/3_Cross_checks.py", "pages/4_Data_health.py",
-             "pages/5_Sources.py", "pages/6_Runs.py"],
+             "pages/5_Sources.py", "pages/6_Runs.py", "pages/7_Look_up.py"],
 )  # fmt: skip
 def test_every_page_opens_through_the_router_with_an_id(run_home: Run, file: str) -> None:
     at = run_home("hosted")
