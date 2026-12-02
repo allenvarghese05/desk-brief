@@ -11,9 +11,10 @@ Registered with `register("yahoo", YahooSource)`. For quotes it is a second opin
 | `quote` | `field=last`, `interval=tick`, `as_of` = Yahoo `regularMarketTime` (the quote instant, P-006) | One `Ticker.history(period="1d")` call per symbol, then `history_metadata` (`regularMarketPrice`, `regularMarketTime`). |
 | `history` | `field` in open/high/low/close, `interval=1d`, `as_of` = 00:00 ET on the bar's exchange-local date, `is_fallback=false` | Window `[target_date - 10d, target_date + 1d)`, `auto_adjust=False`. Only final trading-day bars are kept (see below). A null field is skipped. Configured for the 12 ETFs and stocks (P-019), the four futures, `^IRX`, `^TNX`, `^VIX` and the three foreign indices. |
 | `daily_fallback` | `field=close`, `interval=1d`, `is_fallback=true` | T3 fallback for symbols Stooq normally serves. See below. |
+| `futures_contract` | no observations: one `futures_contracts` row per future (T74) | `Ticker.info["underlyingSymbol"]`, the dated contract behind each continuous future. See "Contract rolls" below. |
 
-Planned per job: morning and eod = quote + history + daily_fallback; intraday = quote only;
-backfill/rebuild = history + daily_fallback. A dataset with no configured feeds is not planned.
+Planned per job: morning and eod = quote + history + daily_fallback + futures_contract;
+intraday = quote only; backfill/rebuild = history + daily_fallback. A dataset with no configured feeds is not planned.
 The one-time `history` job (P-020, card T53) uses `plan_range` instead (below).
 `tier`, `unit` and `scale` always come from the `config.yaml` feed (`scale` multiplies every
 price field; volume is never emitted because it means shares, contracts or zero depending on
@@ -139,27 +140,103 @@ so a NYSE holiday does not excuse an empty answer for `ES=F` or `^TNX`. A weeken
     but the bar is judged final only from 17:00 ET. A Mon-Thu half day's bar is stored by the
     eod run only in winter, and otherwise by the next morning run.
 
-## Continuous futures roll without a marker (limit, T69)
+## Contract rolls (T69, T74; rulings P-027 and P-029)
 
 `ES=F`, `CL=F`, `BZ=F` and `GC=F` are Yahoo's continuous front-month series. Yahoo stitches
 them from one contract to the next with no back-adjustment and no roll marker: past bars keep
-the old contract's prices, and nothing in the quote or the daily bars that Desk Brief stores
-says which contract a value belongs to. A move measured across a roll is therefore partly a
-contract switch (the calendar spread), not a market move, and Desk Brief cannot flag it yet.
+the old contract's prices, and nothing in the quote or the daily bars says which contract a
+value belongs to. A move measured across a roll is partly the calendar spread, not a market
+move. The stored values cannot show it (T69): the FRED spot series lag about 8 business days,
+`ES_F` and `GOLD_F` have no official series, and a roll gap is about the size of an ordinary
+overnight move.
 
-- **Live probe (2026-11-30, yfinance 1.8.0):** compared each date's `BZ=F` and `CL=F` daily
-  close with the closes of named contracts, and printed only contract codes and matches.
-  - `BZ=F` matched one contract on every date through Fri 27 Nov and the next one from Mon
-    30 Nov.
-  - `CL=F` switched between Fri 20 and Mon 23 Nov.
-  - The past bars were not rewritten after the switch.
-- **Why stored values cannot detect it:** the FRED spot series lag about 8 business days, and
-  `ES_F` and `GOLD_F` have no official series. A roll gap is also about the size of an ordinary
-  overnight move.
-- **Follow-up (planner, 2026-11-30):** a `contract:` card to store Yahoo's `underlyingSymbol`
-  (the contract code) with the futures rows, then a card that sets
-  `ChangeRow.unranked_reason = "contract roll"` when a change's value and baseline come from
-  different contracts.
+### Recording the code (`futures_contract`, T74)
+
+- **Field.** `Ticker(symbol).info["underlyingSymbol"]` names the dated contract (a code like
+  `EXH99.NYM`; quoteType `FUTURE`). The quote's `history_metadata` carries no contract field.
+  The raw body keeps it under that name: `{"symbols": {"ES=F": {"underlyingSymbol": ...}}}`;
+  a symbol Yahoo answers without one is stored as `null`, a failed symbol as `{"error": ...}`.
+- **Which symbols.** The `history` symbols of `kind: future` instruments. There is no
+  `futures_contract` feed in `config.yaml`, so adding a future adds its code automatically.
+- **When.** Morning and eod jobs only. Intraday, backfill, rebuild and the one-time history job
+  (`plan_range`) plan no contract request, and a catch-up or manual run for a past date records
+  none (the runner drops table requests whose target date is not today, and its note says
+  "events/filings/futures_contracts not fetched").
+- **Where.** `table_for` sends the request to the `futures_contracts` table (T73), written
+  append-only by `pipeline/clean.py`: one row per future per run, every run kept, each fetch's
+  rows buffered once and written in one file (the ET date of the fetch). `parse` returns no
+  observations for it, so a rebuild that replays its raw file writes and quarantines nothing.
+  A failed symbol gives no row; a lost partition degrades the run, like `events`.
+- **Cost.** One more rate-limit token per future per morning and eod run: 4 tokens, about 8
+  seconds at 30/min. In HTTP terms `Ticker.info` makes about 6 requests per symbol (quote
+  summary, v7 quote, a fundamentals series, and cookie/crumb requests), so about 24 requests per
+  run for the four futures (live probe 2026-12-01, yfinance 1.8.0, all answered; no block or
+  rate limit seen). A batched v7 quote call returns every code in one request but needs an
+  internal yfinance API; the public `Ticker.info` is used instead (P-029).
+
+### Marking a change (`query.py`, P-029)
+
+**What the probe found (T74 live probe).** It printed codes, timestamps and match booleans only.
+The code and the live quote switch first, and the continuous *daily bar* follows 0 to 2 sessions
+later:
+
+- In one roll the code and quote switched before the open, and the daily bar switched two
+  sessions later, across a holiday.
+- In another the code and quote had switched by early morning on the old contract's last
+  trading day, and that day's final daily bar was still the old contract (one session later).
+
+So Yahoo had already switched the code when the eod run fetched it, and often before the
+morning run. A code therefore cannot date a bar, and each switch gets a window of ET dates
+instead (`query.py`, `_contract_roll`):
+
+- **Rows read.** A row's ET date is `et_date(ingested_at)`. For one change, the future's rows
+  with a non-null code and `ingested_at` no later than the brief's `report_time`, from the date
+  `ROLL_LAG_SESSIONS + 1` XNYS sessions before `p0` up to `report_time`, plus the latest such
+  row before that date (so the previous code is known); ordered by `ingested_at`, then
+  `fetch_id`. Nulls are ignored; there is no other lookback.
+- **Switch.** A row whose code differs from the previous row's. The first row read has no
+  previous row and is never a switch.
+- **Window start.** The first date a value could carry the new contract, from the last
+  old-code row: its own ET date if it was recorded before 16:00 ET that day (any day, so a
+  manual run on a weekend or holiday morning followed by a new-code eod row counts from that
+  day); otherwise the next calendar day, which may be a weekend or an XNYS holiday (the eod run,
+  17:30 to 18:30 ET, still records a quote while CME trades).
+- **Window end.** `ROLL_LAG_SESSIONS` = 2 XNYS sessions after the switch row's first bar session
+  (its ET date if an XNYS session and recorded before the close, else the next XNYS session).
+- **Mark.** A future's `ok` change with both ends from Yahoo (a FRED spot value on the same
+  instrument is never marked), from a value dated `p0` to one dated `p1`, gets
+  `unranked_reason = "contract roll"` (and `rankable=False`, before the other ranking rules)
+  when `p0 < end` and `p1 >= start` for any window. `p0` and `p1` are ET dates and need not be
+  sessions (a CME holiday bar, a weekend-dated value); a quote (any interval other than
+  `1d`, `1w`, `1mo`) takes its fetch's ET date (`et_date(ingested_at)`), not its market-time
+  `as_of`. The brief's "not ranked: contract
+  roll" line comes from `chart_header`, and the related-pair check skips unranked changes.
+
+**Why `ROLL_LAG_SESSIONS = 2`.** In the two rolls the probe saw, Yahoo's continuous daily close
+followed the switch by two XNYS sessions in one (across an XNYS holiday) and by one session in
+the other (re-probed once that session's close was final). Two sessions covers both.
+
+**What the probe could and could not show.** The quote side is timed from Yahoo's 15-minute
+history; the code was read only at the probe's own times. In one roll the code and the live
+quote were both on the new contract when read together on the switch day; in the other the
+switch time of the code itself was not observed, only that of the quote. So the probe does not
+prove the code and the quote switch at the same minute.
+
+**Limits.**
+
+- **No back history.** Bars from before T74's first run never have a code, and a code is known
+  only from runs that fetched it.
+- **Unknown stays as today.** With no switch among the rows read, the change is unchanged.
+- **Caught late.** A roll between two runs is caught at the next change that spans it: the
+  window starts at the last old-code row, so a gap in runs is covered whole.
+- **Cost.** About `ROLL_LAG_SESSIONS + 1` = 3 daily changes per roll per future are unranked
+  (more after a gap in runs), including ones whose closes have already caught up. For the
+  monthly oil rolls that is about three unranked days a month for each of WTI and Brent.
+- **Two observations.** N = 2 rests on two observed rolls. A roll whose bars lag more than two
+  sessions is missed after the window. A later card can tune `ROLL_LAG_SESSIONS`, or match each
+  continuous bar to the named contract's bar instead (P-029, option B).
+- **Correction to T69.** T69's note said the code would be stored "with the futures rows". It
+  is a separate table (T73), because the code is a fact about a fetch, not about a bar.
 
 ## Scope: daily bars only, volume only in raw
 

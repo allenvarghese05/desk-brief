@@ -11,6 +11,11 @@ Datasets
 * ``daily_fallback`` daily close for symbols that Stooq normally serves (T3 fallback) ->
   ``field=close``, ``interval=1d``, ``is_fallback=true``. Only planned when config has
   ``dataset: daily_fallback`` yahoo feeds (see ``docs/sources/yahoo.md``).
+* ``futures_contract`` (T74, P-027/P-029) the dated contract a continuous future stands for
+  (``Ticker.info["underlyingSymbol"]``) -> one ``futures_contracts`` row per future, not an
+  observation. Planned on the morning and eod jobs only, for the ``history`` symbols of
+  ``kind: future`` instruments (no feed of its own). ``parse`` returns an empty observations
+  frame for it (``sources/tables.py``); ``table_for`` and ``parse_table`` route its rows.
 
 yfinance does its own HTTP, so :meth:`YahooSource.fetch` ignores the shared ``HttpClient``.
 ``RawResponse.body`` is therefore **not** a byte-exact provider response: it is a JSON
@@ -61,6 +66,7 @@ from deskbrief.schemas import empty_frame, to_frame
 from deskbrief.sources.base import HttpClient, ParseError
 from deskbrief.sources.http import TokenBucket
 from deskbrief.sources.registry import register, registered
+from deskbrief.sources.tables import TableName, table_frame
 from deskbrief.timeutil import ET, Clock, ensure_utc, et_date, utc_now
 
 SOURCE = "yahoo"
@@ -69,14 +75,18 @@ BAR_FIELDS = (("open", "open"), ("high", "high"), ("low", "low"), ("close", "clo
 
 #: Datasets planned per job. ``daily_fallback`` is skipped when config has no such feeds.
 _JOB_DATASETS: dict[JobKind, tuple[str, ...]] = {
-    JobKind.MORNING: ("quote", "history", "daily_fallback"),
+    JobKind.MORNING: ("quote", "history", "daily_fallback", "futures_contract"),
     JobKind.INTRADAY: ("quote",),
-    JobKind.EOD: ("quote", "history", "daily_fallback"),
+    JobKind.EOD: ("quote", "history", "daily_fallback", "futures_contract"),
     JobKind.BACKFILL: ("history", "daily_fallback"),
     JobKind.REBUILD: ("history", "daily_fallback"),
 }
 _BAR_DATASETS = ("history", "daily_fallback")
 RANGE_DATASET = "history"  # the only dataset with range support (plan_range, P-020)
+#: T74: the contract code of each continuous future; feeds the ``futures_contracts`` table
+CONTRACT_DATASET = "futures_contract"
+#: the ``Ticker.info`` field that names the dated contract (T74 live probe, yfinance 1.8)
+CONTRACT_FIELD = "underlyingSymbol"
 
 
 def _finite_float(value: object) -> float | None:
@@ -121,7 +131,11 @@ class YahooSource:
     def plan(self, job: JobKind, ctx: RunContext) -> list[FetchRequest]:
         reqs: list[FetchRequest] = []
         for dataset in _JOB_DATASETS.get(job, ()):
-            symbols = tuple(self._config.feed_index(SOURCE, dataset))
+            symbols = (
+                self._future_symbols()
+                if dataset == CONTRACT_DATASET
+                else tuple(self._config.feed_index(SOURCE, dataset))
+            )
             if not symbols:
                 continue
             params: dict[str, str] = {}
@@ -141,6 +155,15 @@ class YahooSource:
                 )
             )
         return reqs
+
+    def _future_symbols(self) -> tuple[str, ...]:
+        """The ``history`` symbols of ``kind: future`` instruments (T74): the continuous futures
+        whose contract code is recorded. There is no ``futures_contract`` feed in config."""
+        return tuple(
+            symbol
+            for symbol, (inst, _feed) in self._config.feed_index(SOURCE, RANGE_DATASET).items()
+            if inst.kind == "future"
+        )
 
     def plan_range(self, start: date, end: date, ctx: RunContext) -> list[FetchRequest]:
         """The ``history`` request for the ET dates ``[start, end]`` (P-020; used by T53).
@@ -191,7 +214,7 @@ class YahooSource:
             errors = [v["error"] for v in symbols.values() if "error" in v]
             if symbols and len(errors) == len(symbols):
                 http_status, error = None, errors[0]  # every symbol failed
-            elif not any(("price" in v) or v.get("bars") for v in symbols.values()):
+            elif not any(_has_data(v) for v in symbols.values()):
                 if self._expects_data(req, et_date(requested_at)):
                     # a day on which these symbols trade, with nothing at all: block or outage
                     http_status = None
@@ -237,7 +260,7 @@ class YahooSource:
         return False
 
     def _collect(self, req: FetchRequest) -> dict[str, dict[str, Any]]:
-        if req.dataset != "quote" and req.dataset not in _BAR_DATASETS:
+        if req.dataset not in ("quote", CONTRACT_DATASET) and req.dataset not in _BAR_DATASETS:
             raise ValueError(f"unsupported yahoo dataset {req.dataset!r}")
         out: dict[str, dict[str, Any]] = {}
         # yfinance 1.8 hides exceptions by default (rate limits/blocks come back as empty data);
@@ -249,11 +272,12 @@ class YahooSource:
             for symbol in req.symbols:
                 self._bucket.acquire()
                 try:
-                    out[symbol] = (
-                        self._quote(symbol)
-                        if req.dataset == "quote"
-                        else self._bars(symbol, req.params)
-                    )
+                    if req.dataset == "quote":
+                        out[symbol] = self._quote(symbol)
+                    elif req.dataset == CONTRACT_DATASET:
+                        out[symbol] = self._contract(symbol)
+                    else:
+                        out[symbol] = self._bars(symbol, req.params)
                 except Exception as exc:  # isolate one symbol from the rest
                     out[symbol] = {"error": redact(f"{type(exc).__name__}: {exc}")}
         finally:
@@ -275,6 +299,15 @@ class YahooSource:
             "time": when,
             "currency": None if currency is None else str(currency),
         }
+
+    @staticmethod
+    def _contract(symbol: str) -> dict[str, Any]:
+        """The dated contract behind a continuous future (T74): ``Ticker.info``'s
+        ``underlyingSymbol``, kept in raw under that name; ``None`` when Yahoo names none.
+        One rate-limit token; yfinance makes about six HTTP requests for it (live probe)."""
+        info = yf.Ticker(symbol).info or {}
+        code = info.get(CONTRACT_FIELD)
+        return {CONTRACT_FIELD: (code.strip() or None) if isinstance(code, str) else None}
 
     @staticmethod
     def _bars(symbol: str, params: Any) -> dict[str, Any]:
@@ -299,8 +332,47 @@ class YahooSource:
 
     # -- parse -----------------------------------------------------------------------------
 
+    def table_for(self, req: FetchRequest) -> TableName | None:
+        """``futures_contracts`` for the contract-code request (T74); observations otherwise."""
+        return "futures_contracts" if req.dataset == CONTRACT_DATASET else None
+
+    def parse_table(self, raw: RawResponse) -> pd.DataFrame:
+        """One ``futures_contracts`` row per configured future that answered (T74).
+
+        A symbol whose call failed gives no row (its code is unknown, not null). A symbol Yahoo
+        answered without a code gives a row with a null ``contract``. Symbols that are not a
+        configured future's ``history`` symbol stay in raw only.
+        """
+        if raw.request.dataset != CONTRACT_DATASET:
+            raise ParseError(f"yahoo dataset {raw.request.dataset!r} has no table")
+        if not raw.body:
+            raise ParseError("futures_contract response has no body")
+        futures = set(self._future_symbols())
+        index = self._config.feed_index(SOURCE, RANGE_DATASET)
+        rows: list[dict[str, Any]] = []
+        for symbol, entry in _load_symbols(raw.body).items():
+            if not isinstance(entry, dict):
+                raise ParseError(f"{symbol}: expected an object, got {type(entry).__name__}")
+            if "error" in entry or symbol not in futures:
+                continue
+            code = entry.get(CONTRACT_FIELD)
+            if code is not None and (not isinstance(code, str) or not code.strip()):
+                raise ParseError(f"{symbol}: bad {CONTRACT_FIELD} {code!r}")
+            rows.append(
+                {
+                    "instrument_id": index[symbol][0].id,
+                    "source": SOURCE,
+                    "dataset": CONTRACT_DATASET,
+                    "symbol": symbol,
+                    "contract": None if code is None else code.strip(),
+                }
+            )
+        return table_frame("futures_contracts", rows)
+
     def parse(self, raw: RawResponse) -> pd.DataFrame:
         dataset = raw.request.dataset
+        if dataset == CONTRACT_DATASET:
+            return empty_frame("parsed_observations")  # a table fetch (sources/tables.py)
         if dataset not in ("quote", *_BAR_DATASETS):
             raise ParseError(f"unsupported yahoo dataset {dataset!r}")
         if not raw.body:
@@ -336,6 +408,12 @@ class YahooSource:
         if not rows:
             return empty_frame("parsed_observations")
         return to_frame("parsed_observations", rows)
+
+
+def _has_data(entry: dict[str, Any]) -> bool:
+    """A symbol's entry carries data: a quote price, bars, or an answer about its contract
+    (T74; a null code is still an answer, recorded as such)."""
+    return "price" in entry or bool(entry.get("bars")) or CONTRACT_FIELD in entry
 
 
 def _load_symbols(body: bytes) -> dict[str, Any]:
