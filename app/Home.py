@@ -33,6 +33,7 @@ PAGES = (
     ("pages/4_Data_health.py", "Data health", "Data_health"),
     ("pages/5_Sources.py", "Sources", "Sources"),
     ("pages/6_Runs.py", "Runs", "Runs"),
+    ("pages/7_Look_up.py", "Look up", "Look_up"),
 )
 
 

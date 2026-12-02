@@ -306,6 +306,32 @@ PENDING (formal). Record here: date, yfinance version, one quote and one history
 Allowed hosts when probing: `query1.finance.yahoo.com`, `query2.finance.yahoo.com`,
 `fc.yahoo.com`, `guce.yahoo.com`.
 
+## Lookups (T75, P-028)
+
+The dashboard's Look up page (`src/deskbrief/lookup.py`) calls the public `YahooSource.fetch`
+live for one company someone searched for: one `history` request, one symbol, about a year
+(366 days, `end` = today, exclusive). Nothing is stored and `parse` is not used (it keeps only
+configured symbols); the lookup reads that symbol's `bars` from the response body.
+
+- **How often**: once per new lookup in local mode. A result is kept for an hour per display
+  mode and ticker; a session makes at most 10 new lookups a minute. yfinance may add its own
+  session calls. The one `YahooSource` instance the lookup service holds applies the usual
+  limiter (`rate_per_min: 30`) to every session.
+- **Which bars**: the current ET date's bar is left out (still forming), as the dashboard's
+  `data.build_bars` does for stored bars. Each close is tier 2, source `yahoo`, as of 00:00 ET on
+  its bar date; the fetch time appears only in the page's "Looked up live ... at" line.
+- **Symbol**: the SEC list's own ticker. Both the SEC list and Yahoo write a share class with
+  `-` (`EXMQ-B`), so the class separator is kept; a `.` is mapped to `-`. The owner's live
+  probe confirms this format.
+- **The switch**: `sources.yahoo.enabled: false` means no lookup calls Yahoo (`fetch` does not
+  check the switch itself); the page shows prices' "no data" line.
+- **Hosted mode**: no Yahoo call and no prices until `lookup.HOSTED_LOOKUP_PRICES` is turned on
+  (a one-line PR once H9 records Yahoo's display terms).
+- **`hide_exceptions`**: `fetch` flips yfinance's process-wide `config.debug.hide_exceptions`
+  around its calls. Two lookups at once could restore it out of order, so every lookup's Yahoo
+  call holds one process-wide lock (`lookup._YAHOO_LOCK`). The dashboard runs no scheduled
+  job, so nothing else in its process calls Yahoo.
+
 ## Terms
 
 Do not commit real Yahoo responses (their terms). Fixtures in `tests/fixtures/synthetic/yahoo/`
