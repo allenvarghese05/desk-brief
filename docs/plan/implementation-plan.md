@@ -1501,21 +1501,22 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
   - **Mark rolls.**
     - **(Replaced by P-029.) The contract in force.** The probe found that the code switches before Yahoo's continuous daily closes do: once by two XNYS sessions, once by at least one. So a code can't date a bar.
     - **Fetch.** Use the public `Ticker.info` `underlyingSymbol` through the adapter's rate bucket (one token per future), not an internal batch API. `docs/sources/yahoo.md` records the request count per run.
-    - **Rows read.** For one change, read the instrument's rows with a non-null `contract` and `ingested_at` no later than the brief's `report_time`, as follows:
-      - rows whose ET date runs from `ROLL_LAG_SESSIONS + 1` XNYS sessions before `p0` through `p1`;
+    - **Rows read.** A row's ET date is `et_date(ingested_at)`; the table has no other timestamp. For one change, read the instrument's rows that have a non-null `contract` and `ingested_at` no later than the brief's `report_time`:
+      - rows whose ET date is on or after the date `ROLL_LAG_SESSIONS + 1` XNYS sessions before `p0`, up to `report_time`;
       - plus the latest such row before that range, so the previous code is known.
 
-      Nulls are ignored. There is no other lookback.
-    - **Code switch.** A switch is a row whose code differs from the previous row's code, in `ingested_at` order.
-    - **First bar session of a row.** A row's first bar session is:
-      - its ET date, if that date is an XNYS session and `ingested_at` is before that session's close;
-      - otherwise, the next XNYS session.
-    - **Window.** A switch's window is a range of ET dates:
-      - it starts at the first bar session of the row before the switch (the last row with the old code);
-      - it ends `ROLL_LAG_SESSIONS` XNYS sessions after the switch row's first bar session.
+      Nulls are ignored. There is no other lookback. Rows are ordered by `ingested_at`, then `fetch_id`.
+    - **Code switch.** A switch is a row whose code differs from the previous row's code, in that order.
+    - **Window.** A switch's window is a range of ET dates.
+      - It starts at the first date a value could carry the new contract, read from the last row on the old code (the row before the switch):
+        - that row's ET date, if it is an XNYS session and the row's `ingested_at` is before that session's close;
+        - otherwise, the next calendar day. That day may be a weekend or an XNYS holiday, on which the eod run still records a quote while CME trades.
+      - It ends `ROLL_LAG_SESSIONS` XNYS sessions after the switch row's first bar session. That session is the switch row's ET date if that is an XNYS session and `ingested_at` is before its close; otherwise it is the next XNYS session.
 
-      `ROLL_LAG_SESSIONS = 2` is a named constant in `query.py`, documented in `yahoo.md` with the probe's evidence: codes and session counts only.
-    - **When to mark.** A change runs from a previous value dated `p0` to a last value dated `p1`. These are ET dates; a quote takes its fetch's ET date, and dates need not be XNYS sessions (CME holiday bars, weekend-dated values).
+      `ROLL_LAG_SESSIONS = 2` is a named constant in `query.py`. `yahoo.md` documents it with the probe's evidence: session counts only, with no real contract codes, dates or prices.
+    - **When to mark.** A change runs from a previous value dated `p0` to a last value dated `p1`.
+      - These are ET dates, and they need not be XNYS sessions (CME holiday bars, weekend-dated values).
+      - A quote takes the ET date of its fetch, `et_date(ingested_at)`, not of its `as_of`: a tick's `as_of` is the provider's market time and can fall on another ET date.
       - It is a contract roll if, for any switch window `[start, end]`, `p0 < end` and `p1 >= start`.
       - Only changes with `status == "ok"` are marked. For them, set `unranked_reason` to "contract roll" before `_ranked`, together with `rankable=False`. `_pair_caveat` reads `rankable`.
     - **Unknown codes.** When the rows read contain no switch, the change stays as it is today. Bars from before T74's first run never have a code.
@@ -1528,7 +1529,8 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
     - a switch recorded by the eod run on session e, with the morning row of e on the old code, marks the evening's quote dated e against the close of e-1 (a quote taken after 16:00 ET is not replaced by that day's close);
     - a switch whose previous row is several sessions old (catch-up or outage gap) marks a change anywhere in that gap;
     - a change ending on a CME holiday bar or a weekend-dated value inside the window is marked;
-    - a switch row dated on a day that isn't an XNYS session starts from the next session;
+    - a switch row dated on a day that isn't an XNYS session has its first bar session on the next XNYS session;
+    - eod rows on XNYS holiday H (new code) and on session H-1 (old code): the holiday quote dated H against the close of H-1 is marked;
     - a change with a status other than `ok` is never marked;
     - a change entirely after the covered window is unchanged;
     - the same code throughout is unchanged;
@@ -1539,7 +1541,7 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
     - each fetch's rows are written exactly once (T73 review);
     - the read takes the rows described under "Rows read", including the one row before the range (T73 review).
   - No real provider values in fixtures or the PR.
-- Changelog: card created from P-027 (T69's roll finding, 2026-11-30). PR #108 review: write path, read path and the point-in-time rule made buildable; round 2: no `config.yaml` edit, `runner.py` flush, the eod-switch rule. P-029 (2026-12-01): the probe showed codes switch before the closes, so marking uses a switch window (`ROLL_LAG_SESSIONS = 2`) and the fetch is named. PR #113 review: the window starts at the last old-code row, uses ET dates (not only sessions), and the rows read are defined.
+- Changelog: card created from P-027 (T69's roll finding, 2026-11-30). PR #108 review: write path, read path and the point-in-time rule made buildable; round 2: no `config.yaml` edit, `runner.py` flush, the eod-switch rule. P-029 (2026-12-01): the probe showed codes switch before the closes, so marking uses a switch window (`ROLL_LAG_SESSIONS = 2`) and the fetch is named. PR #113 review: the window starts at the last old-code row, uses ET dates (not only sessions), and the rows read are defined. Round 2: after-close starts move to the next calendar day (an XNYS-holiday eod quote), the rows are read up to `report_time`, and no real codes go in the doc.
 
 ### Phase 4G — Look up any company (ruling P-028, 2026-12-01)
 

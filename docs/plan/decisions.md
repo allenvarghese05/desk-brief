@@ -342,7 +342,7 @@ Rulings that change the spec or plan. Each has an id, a date, the decision, the 
 
 ## P-029 · 2026-12-01 · Futures rolls: mark a window of dates around a contract switch
 - Decision: T74 marks a change "contract roll" when it overlaps a switch window, a range of ET dates around a recorded contract switch.
-  - **The window starts** at the first session whose bar could carry the new contract: the first bar session of the last row still on the old code.
+  - **The window starts** at the first date whose quote could carry the new contract. That is the last old-code row's ET date if the row was recorded before that XNYS session's close, otherwise the next calendar day. An XNYS-holiday eod run still records a CME quote.
   - **The window ends** `ROLL_LAG_SESSIONS = 2` XNYS sessions after the switch row's first bar session.
   - **What it replaces:** P-027's test of "two ends under different known contracts", and T74's rule that a code dates the bar it was recorded beside.
   - **The code** comes from the public `Ticker.info` `underlyingSymbol`.
@@ -351,4 +351,4 @@ Rulings that change the spec or plan. Each has an id, a date, the decision, the 
   - A change wrongly left unranked is the safer error. It still shows, labelled "not ranked: contract roll". A missed roll can top the brief with a jump that isn't a move.
   - The window starts at the last old-code row, not at the switch row, because a quote switches with the code. An eod run's quote on the new contract is compared against the previous close on the old one.
 - Cost: about `ROLL_LAG_SESSIONS + 2` daily changes per roll per future are left unranked, and more after a gap in runs. The value 2 rests on two observed rolls; a later card can tune it from more runs.
-- Status: the planner ruled on 2026-12-01 when T74 stopped and asked; the implementer recommended this option. PR #113 review round 1 moved the window start, made the window a range of ET dates, and defined which rows are read. The precise alternative, fetching the named contract's own history and storing per-bar matches, needs a contract change and is not planned.
+- Status: the planner ruled on 2026-12-01 when T74 stopped and asked; the implementer recommended this option. PR #113 review round 1 moved the window start, made the window a range of ET dates, and defined which rows are read. Round 2 moved an after-close start to the next calendar day. The precise alternative, fetching the named contract's own history and storing per-bar matches, needs a contract change and is not planned.
