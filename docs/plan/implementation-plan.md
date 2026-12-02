@@ -1499,27 +1499,32 @@ The Phase 4C to 4E rules still apply: provenance, the synthetic store for screen
     - whether Yahoo has already switched the code when the eod run (17:00 to 18:00 ET) fetches it on a roll day. If it has, a code whose `ingested_at` is after that ET date's XNYS close (the eod job's row) applies from the next XNYS session, not to that date's own bar; the rule below and a test say so. If the probe cannot tell, stop and ask the planner before coding the rule.
   - **Record the code.** On the morning and eod jobs only (not intraday, backfill, history or rebuild), Yahoo plans one `futures_contract` request whose `table_for` returns `futures_contracts`. That gives one row per future per run. The raw response keeps the field too.
   - **Mark rolls.**
-    - **The contract in force.** For a stored value (a daily bar, or a quote), it is the latest non-null `contract` for that instrument that meets three conditions:
-      - its `ingested_at` is no later than the brief's `report_time`;
-      - its ET date is on or before the value's ET date (`et_date(as_of)`);
-      - its ET date is no more than 5 XNYS business days before the value's.
-
-      Rows with a null `contract` are ignored, and weekends and holidays count by the XNYS calendar.
-    - **When to mark.** When `ChangeRow.previous` and `ChangeRow.last` fall under two different known codes, set `unranked_reason` to "contract roll" before `_ranked`, or together with `rankable=False`. `_pair_caveat` reads `rankable`.
+    - **(Replaced by P-029.) The contract in force.** The probe found that the code switches up to two XNYS sessions before Yahoo's continuous daily closes do. So a code can't date a bar.
+    - **Fetch.** Use the public `Ticker.info` `underlyingSymbol` through the adapter's rate bucket (one token per future), not an internal batch API. `docs/sources/yahoo.md` records the request count per run.
+    - **Code switch.** A switch is a recorded non-null code that differs from the previous non-null code for the same instrument. Only rows with `ingested_at` no later than the brief's `report_time` count. Nulls are ignored, and only switches within the 5-XNYS-day lookback are considered.
+    - **Covered sessions.** A switch covers XNYS sessions from its first possible bar session through `ROLL_LAG_SESSIONS = 2` sessions after it. `ROLL_LAG_SESSIONS` is a named constant in `query.py`, documented in `yahoo.md` with the probe's evidence: codes and session counts only. The first possible bar session is:
+      - the switch row's ET date, if `ingested_at` is before that date's XNYS close;
+      - otherwise, the next XNYS session.
+    - **When to mark.** A change runs from a previous value dated `p0` to a last value dated `p1` (ET dates; a quote takes its fetch's ET date). It is a contract roll if any covered session `d` has `p0 < d <= p1`. Then set `unranked_reason` to "contract roll" before `_ranked`, together with `rankable=False`. `_pair_caveat` reads `rankable`.
     - **No display changes.** `chart_header` already prints "not ranked: …". No dashboard or report file changes.
-    - **Unknown codes.** When either code is unknown, the change stays as it is today. Bars from before T74's first run never have a code.
+    - **Unknown codes.** When an instrument has no non-null code within the lookback, the change stays as it is today. Bars from before T74's first run never have a code.
   - **The doc.** `docs/sources/yahoo.md` records the method and its limits: no back history, a code is known only from runs that fetched it, and a roll between two runs is caught at the next change that spans it. It also corrects T69's note that the code would be stored "with the futures rows".
 - Acceptance:
   - Tests on invented fixtures, using invented contract codes:
-    - a change across a code switch is marked, unranked and left out of related pairs (`_pair_caveat`);
-    - the same contract on both sides is unchanged;
-    - an unknown or null code on either side is unchanged;
-    - a code recorded after `report_time` is ignored;
+    - a change spanning a covered session is marked, unranked and left out of related pairs (`_pair_caveat`), in both cases:
+      - a switch recorded before the open of session s, with bars switching at s+2 across an XNYS holiday;
+      - a switch recorded before the open, with bars switching at s+1;
+    - a switch recorded after the XNYS close covers from the next session;
+    - a change entirely after the covered window is unchanged;
+    - the same code throughout is unchanged;
+    - no known code is unchanged;
+    - a switch recorded after `report_time` is ignored;
     - a non-future is unchanged;
     - a rebuild or history run plans no `futures_contract` request, and a catch-up run records no code;
-    - an eod code that has already switched does not give that day's bar the new contract (only if the probe found the switch at eod).
+    - each fetch's rows are written exactly once (T73 review);
+    - the read applies the ET-date and 5-XNYS-day window (T73 review).
   - No real provider values in fixtures or the PR.
-- Changelog: card created from P-027 (T69's roll finding, 2026-11-30). PR #108 review: write path, read path and the point-in-time rule made buildable; round 2: no `config.yaml` edit, `runner.py` flush, the eod-switch rule.
+- Changelog: card created from P-027 (T69's roll finding, 2026-11-30). PR #108 review: write path, read path and the point-in-time rule made buildable; round 2: no `config.yaml` edit, `runner.py` flush, the eod-switch rule. P-029 (2026-12-01): the probe showed codes switch before the closes, so marking uses a covered-session window (`ROLL_LAG_SESSIONS = 2`) and the fetch is named.
 
 ### Phase 4G — Look up any company (ruling P-028, 2026-12-01)
 
