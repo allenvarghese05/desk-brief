@@ -1,6 +1,8 @@
 """The Macro page (T54, P-021): the views a global-macro desk reads first.
 
 * VIX term structure (9D, 30D, 3M, 6M) now, a week and a month ago, its shape in words,
+* implied volatility across assets (T70, P-026): VIX, GVZ, OVX, VVIX and SKEW, each with its
+  change, its 1-year percentile and the 20-day realised volatility of its underlying,
 * the Treasury curve's change by tenor against 1W, 1M and 1Y, and the 2s10s history,
 * gold against the 10-year real (TIPS) yield,
 * a 90-day correlation heatmap of daily changes,
@@ -36,12 +38,14 @@ from datetime import date, datetime, timedelta
 from html import escape
 from itertools import pairwise
 
+import numpy as np
 import pandas as pd
 from app import theme
 from app.components import tvchart
 from app.components.chart import tier_text
 from app.components.data import CURVE_TENORS
 from app.components.panels import SHORT, provenance_of
+from app.components.tearsheet import GAP_BDAYS, VOL_DAYS
 from app.components.values import (
     TIER_GLYPH,
     TIER_NAME,
@@ -96,10 +100,25 @@ COT = (
     ("COT_ES_NET", "COT_ES_OI", "S&P 500 e-mini (CME)"),
     ("COT_ZN_NET", "COT_ZN_OI", "10-year note (CBOT)"),
 )
+#: implied volatility across assets (T70): (Cboe index, what it measures, its underlying's
+#: instruments in order of preference; the first one stored is used, as for gold)
+IMPLIED: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("VIX", "S&P 500", ("ES_F", "SPY")),
+    ("GVZ", "Gold", GOLD_IDS),
+    ("OVX", "Oil", ("WTI", "USO")),
+    ("VVIX", "VIX", ("VIX",)),
+    ("SKEW", "S&P tail", ()),  # a tail-risk index, not a volatility: no realised counterpart
+)
+_UNDERLYING = {"ES_F": "S&P 500 e-mini futures", "SPY": "SPY", "GOLD_F": "gold futures",
+               "GLD": "GLD", "WTI": "WTI crude futures", "USO": "USO", "VIX": "VIX"}  # fmt: skip
+#: the percentile looks back this many calendar days
+PCTILE_DAYS = 365
 #: every instrument the page reads bars for
 ALL_IDS: tuple[str, ...] = tuple(
     dict.fromkeys(
         [i for i, _, _ in VIX_TERM]
+        + [i for i, _, _ in IMPLIED]
+        + [u for _, _, under in IMPLIED for u in under]
         + list(CURVE_TENORS)
         + [*GOLD_IDS, REAL_ID]
         + [i for i, _ in CORR_SET if i != "GOLD"]
@@ -311,8 +330,9 @@ div[class*="st-key-db-mx-tbl-"] {{ gap: 0 !important; }}
 /* Streamlit's markdown block has margin-bottom: -16px: the header row would hang 16 px into
    the first row, its hairline through the first figure (T60B fit check) */
 div[class*="st-key-db-mx-tbl-"] [data-testid="stMarkdownContainer"] {{ margin-bottom: 0; }}
-/* phone: only the heatmap scrolls sideways; the other tables fit, with each figure's as-of
-   in its tooltip (P-022 no longer asks for the full line under every figure) */
+/* phone: the heatmap and the implied-vol table (five figures a row, T70) scroll sideways inside
+   their block; the other tables fit, with each figure's as-of in its tooltip (P-022 no longer
+   asks for the full line under every figure) */
 .st-key-db-mx-tbl-heat .db-mx-grid {{ grid-template-columns: minmax(84px, 1.2fr)
   repeat(var(--db-cols), minmax(58px, 1fr)); }}
 @media (max-width: 900px) {{
@@ -320,6 +340,8 @@ div[class*="st-key-db-mx-tbl-"] [data-testid="stMarkdownContainer"] {{ margin-bo
   .st-key-db-mx-tbl-heat > div {{ min-width: 720px; }}
 }}
 @media (max-width: 640px) {{
+  .st-key-db-mx-tbl-ivol {{ overflow-x: auto; }}
+  .st-key-db-mx-tbl-ivol > div {{ min-width: 560px; }}
   .db-mx-grid {{ grid-template-columns: minmax(64px, 1.1fr) repeat(var(--db-cols),
     minmax(0, 1fr)); gap: 4px; padding: 8px 0; }}
   .db-mx-c .db-asofline {{ display: none; }}
@@ -546,6 +568,139 @@ def vix_term(bars: Bars) -> Panel:
     )
     return Panel(f'<div class="db-mx-words">{escape(words)}</div>{svg}{leg_html}', table, extra,
                  cap)  # fmt: skip
+
+
+# ---------------------------------------------------------------------------
+# implied volatility across assets (T70)
+# ---------------------------------------------------------------------------
+
+
+def realised_vol(bars: pd.DataFrame) -> tuple[float, pd.DataFrame, bool] | None:
+    """(annualised % volatility, the bars it used, whether a gap was skipped) over the last
+    :data:`VOL_DAYS` daily log returns, the tearsheet's rule (T58): a move across more than
+    :data:`GAP_BDAYS` business days without a close is left out. ``None`` with fewer moves.
+    """
+    if len(bars) < 2:
+        return None
+    closes = bars["close"].astype(float).reset_index(drop=True)
+    moves = pd.Series(np.log(closes.where(closes > 0))).diff() * 100
+    days = bars["d"].dt.date.reset_index(drop=True)
+    gap = pd.Series([False] + [int(np.busday_count(a, b)) > GAP_BDAYS for a, b in pairwise(days)])
+    used = moves[~gap].dropna().tail(VOL_DAYS)
+    if len(used) < VOL_DAYS:
+        return None
+    first = int(used.index[0]) - 1
+    skipped = bool(gap.iloc[first + 1 :].any())
+    vol = float(used.std()) * math.sqrt(252)
+    return vol, bars.iloc[first:], skipped
+
+
+def percentile(bars: pd.DataFrame, p: Point) -> tuple[float, pd.DataFrame] | None:
+    """Where ``p`` sits among the stored closes of the year to its date, 0 (the year's low) to
+    100 (its high), counting ties as half. ``None`` when the store does not reach back a year:
+    a percentile of a few weeks would read as a yearly one."""
+    start = p.d - timedelta(days=PCTILE_DAYS)
+    if bars.empty or bars["d"].iloc[0].date() > start + timedelta(days=MAX_GAP_DAYS):
+        return None
+    days = bars["d"].dt.date
+    win: pd.DataFrame = bars[(days > start) & (days <= p.d)]
+    vals = win["close"].astype(float)
+    below, same = int((vals < p.value).sum()), int((vals == p.value).sum())
+    return (below + same / 2) / len(vals) * 100, win
+
+
+def _underlying(bars: Bars, ids: Sequence[str]) -> tuple[str, pd.DataFrame]:
+    """The first of ``ids`` with stored bars (futures before their ETF proxy)."""
+    for iid in ids:
+        f = bars.get(iid, pd.DataFrame())
+        if not f.empty:
+            return iid, f
+    return (ids[0] if ids else ""), pd.DataFrame()
+
+
+def _realised_cell(bars: Bars, ids: Sequence[str]) -> str:
+    if not ids:
+        return _gap("—", "a tail-risk index, not a volatility: no realised counterpart")
+    uid, frame = _underlying(bars, ids)
+    name = _UNDERLYING.get(uid, uid)
+    if frame.empty:
+        return _gap("no data", f"no {' or '.join(_UNDERLYING.get(i, i) for i in ids)} closes")
+    r = realised_vol(frame)
+    if r is None:
+        return _gap(f"needs {VOL_DAYS}D", f"needs {VOL_DAYS} daily moves of {name}")
+    vol, used, skipped = r
+    what = f"{VOL_DAYS}-day realised volatility of {name} daily closes, annualised"
+    if skipped:
+        what += f"; moves across a gap of more than {GAP_BDAYS} business days are left out"
+    return value_cell(f"{vol:.1f}%", _frames_prov([used], what, end_only=True))
+
+
+def implied_vol(bars: Bars) -> Panel:
+    """The implied-volatility panel: each Cboe index's level, its change against about 1 week
+    and 1 month, its 1-year percentile and its underlying's realised volatility. A missing
+    index says "no data" (never zero); every figure is from stored closes only."""
+    rows: list[tuple[str, str, str]] = []
+    used: list[pd.DataFrame] = []
+    latest: list[date] = []
+    for iid, what, under in IMPLIED:
+        frame = bars.get(iid, pd.DataFrame())
+        name = f"{iid} · {what}"
+        realised = _realised_cell(bars, under)
+        uid, uframe = _underlying(bars, under)
+        if not uframe.empty and uid != iid:
+            used.append(uframe)
+        p = point(frame)
+        if p is None:
+            cells = [_gap("no data", "nothing stored"), "", "", "", realised]
+            rows.append(("", name, grid_row(escape(name), cells, 5)))
+            continue
+        used.append(frame)
+        latest.append(p.d)
+        cells = [value_cell(f"{p.value:.2f}", _prov(p))]
+        for lab, days in VIX_BACK:
+            q = point(frame, p.d - timedelta(days=days))
+            cells.append(
+                _need(lab, days, frame)
+                if q is None
+                else _since(p, q, signed(p.value - q.value, 2), "close", "points")
+            )
+        pct = percentile(frame, p)
+        if pct is None:
+            cells.append(_need("1Y", PCTILE_DAYS, frame))
+        else:
+            rank, win = pct
+            cells.append(
+                value_cell(
+                    f"{rank:.0f}",
+                    _frames_prov(
+                        [win],
+                        f"percentile of the latest close among the {len(win)} stored daily "
+                        "closes of the past year (0: the year's low, 100: its high)",
+                        end_only=True,
+                    ),
+                )
+            )
+        cells.append(realised)
+        rows.append((iid, name, grid_row(escape(name), cells, 5)))
+    head = grid_row(
+        "Index", ["Level", "vs 1W", "vs 1M", "1Y pctile", f"Realised {VOL_DAYS}D"], 5, head=True
+    )
+    note = (
+        '<div class="db-note">Level: Cboe 30-day implied volatility, in annualised volatility '
+        "points (VVIX: of VIX itself). Realised: the underlying's daily log returns over the "
+        f"last {VOL_DAYS} trading days, annualised. 1Y pctile: where the latest close sits among "
+        "the stored closes of the past year (0: the year's low, 100: its high). SKEW prices "
+        "S&P 500 tail risk (100: none beyond normal) and is not a volatility.</div>"
+    )
+    cap = ""
+    if latest:
+        cap = caption(
+            f"Cboe implied volatility indices and SKEW (daily closes), latest "
+            f"{max(latest):%d %b %Y} against about 1 week and 1 month earlier and the past year; "
+            "realised volatility from each underlying's daily closes",
+            used,
+        )
+    return Panel("", Table(5, head, tuple(rows)), note, cap)
 
 
 # ---------------------------------------------------------------------------

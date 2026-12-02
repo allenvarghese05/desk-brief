@@ -384,6 +384,24 @@ instruments:
     unit: index_pts
     feeds:
       - {source: cboe, dataset: vix_history, symbol: SKEW, tier: 3}
+  # T70 (P-026): owner's Cboe probe 2026-12-02, both DATE,<SYMBOL> like GVZ (docs/sources/cboe.md).
+  # Not OVX on Yahoo: ^OVX has no intraday bars (one 16:00 print, like ^SKEW), so
+  # feed_completeness would fail daily. ^VVIX ticks through the session, so it has a quote.
+  - id: OVX
+    name: Cboe Crude Oil ETF Volatility Index
+    asset_class: vol
+    kind: index
+    unit: index_pts
+    feeds:
+      - {source: cboe, dataset: vix_history, symbol: OVX, tier: 3}
+  - id: VVIX
+    name: Cboe VIX of VIX Index
+    asset_class: vol
+    kind: index
+    unit: index_pts
+    feeds:
+      - {source: yahoo, dataset: quote, symbol: ^VVIX, tier: 2}
+      - {source: cboe, dataset: vix_history, symbol: VVIX, tier: 3}
 
   # ---------------- Overseas indices (overnight) ----------------
   - id: N225
@@ -533,7 +551,7 @@ datasets:   # expected publish times drive freshness; before expected_by the che
      calendar: SIFMA_US, grace_minutes: 90, release_weekday: 2}
   - {source: ecb, dataset: eurofxref, expected_by_et: "11:00", lag_bdays: 0, calendar: TARGET}
   - {source: stooq, dataset: daily, expected_by_et: "20:00", lag_bdays: 0, calendar: XNYS}
-  # T47: covers all seven Cboe symbols. Probe 2026-11-19 15:08 ET: every file ended at 11/18.
+  # T47: covers every Cboe symbol (nine since T70). Probe 2026-11-19 15:08 ET: every file ended at 11/18.
   - {source: cboe, dataset: vix_history, expected_by_et: "20:00", lag_bdays: 0, calendar: XNYS}
   # T49: CFTC COT. Released Fridays 15:30 ET with positions as of the Tuesday (3 weekdays back);
   # a federal holiday in the week moves the release to the next business day (Monday in the 2026

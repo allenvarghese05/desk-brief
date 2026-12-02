@@ -1,7 +1,7 @@
 # Cboe daily index history (daily close, tier 3)
 
-Code: `src/deskbrief/sources/cboe.py` · dataset `vix_history` · symbols VIX (T13), and VIX9D,
-VIX3M, VIX6M, VXN, GVZ and SKEW (T47, ruling P-021b).
+Code: `src/deskbrief/sources/cboe.py` · dataset `vix_history` · symbols VIX (T13), VIX9D,
+VIX3M, VIX6M, VXN, GVZ and SKEW (T47, ruling P-021b), and OVX and VVIX (T70, ruling P-026).
 
 | Symbol | Instrument | What it is | Layout |
 |---|---|---|---|
@@ -12,10 +12,12 @@ VIX3M, VIX6M, VXN, GVZ and SKEW (T47, ruling P-021b).
 | `VXN` | `VXN` | Nasdaq-100 30-day implied vol | OHLC |
 | `GVZ` | `GVZ` | Gold ETF (GLD) 30-day implied vol | single |
 | `SKEW` | `SKEW` | S&P 500 tail-risk (skew) index | single |
+| `OVX` | `OVX` | Crude oil ETF (USO) 30-day implied vol | single |
+| `VVIX` | `VVIX` | 30-day implied vol of VIX (vol of vol) | single |
 
 All are `asset_class: vol`, `kind: index`, unit `index_pts`, field `close`, interval `1d`, tier 3.
 The dataset keeps its T13 name `vix_history` for every symbol, so the one freshness entry
-(`expected_by_et: "20:00"`, `lag_bdays: 0`, XNYS) covers all seven.
+(`expected_by_et: "20:00"`, `lag_bdays: 0`, XNYS) covers all nine.
 
 ## Endpoint
 
@@ -24,7 +26,8 @@ no params): each file is the symbol's whole history. Dates are `MM/DD/YYYY`. Two
 (`SYMBOL_SPECS` in the code):
 
 - **OHLC:** `DATE,OPEN,HIGH,LOW,CLOSE`. `CLOSE` is emitted.
-- **single:** `DATE,<SYMBOL>` (`DATE,GVZ`, `DATE,SKEW`). The one value column is emitted.
+- **single:** `DATE,<SYMBOL>` (`DATE,GVZ`, `DATE,SKEW`, `DATE,OVX`, `DATE,VVIX`). The one value
+  column is emitted.
 
 The old host `cdn.cboe.com` answers 307 to `cdn-api.cboe.com` (probe 2026-11-18, below).
 
@@ -75,7 +78,50 @@ through `YahooSource._quote`, got a USD price for each. SKEW has no Yahoo quote 
 publishes `^SKEW` as one post-close print (about 17:00 ET; 5-minute intraday history returns no
 bars), so `feed_completeness`, which needs a `yahoo/quote` tick inside 09:30–16:00 ET, would fail
 every session day, and the print equals the Cboe close anyway. SKEW's brief row shows its value and
-date only. The dashboard bars show the full daily series.
+date only. The dashboard bars show the full daily series. Since T70, VVIX has a Yahoo quote
+(`^VVIX`) and OVX has none, for the same reason as SKEW (probe below).
+
+## On the dashboard (T70)
+
+Macro's "Implied volatility across assets" panel (`macro.implied_vol`) shows VIX, GVZ, OVX,
+VVIX and SKEW from the stored daily closes (Cboe, tier 3, on any day Cboe has a close): the
+level, its change against about 1 week and 1 month, and where it sits among the stored closes of
+the past year (a percentile). Each implied vol sits beside the 20-day realised vol of its
+underlying: the S&P 500 (ES futures, else SPY), gold (futures, else GLD), WTI crude (else USO)
+and VIX itself for VVIX. SKEW is not a volatility and has none.
+
+## Live probe (2026-12-02, T70: OVX and VVIX)
+
+The T70 session's request to Cboe was refused by its sandbox, so the owner ran the probe on
+2026-12-02 at 21:04 UTC. It is keyless and prints only the status, redirect, first line, row
+count, column count and the first and last date (column 1 only), never a price:
+
+```bash
+for s in OVX VVIX; do f=$(mktemp); r=$(curl -sS -o "$f" -w '%{http_code} %{redirect_url}' "https://cdn-api.cboe.com/api/global/us_indices/daily_prices/${s}_History.csv"); echo "$s HTTP $r"; head -1 "$f" | cut -c1-80; awk -F, 'NR>1 && NF>0 {n++; if(!a) a=$1; b=$1; c=NF} END {print "rows=" n, "first=" a, "last=" b, "columns=" c}' "$f"; rm -f "$f"; done; date -u
+```
+
+| Symbol | HTTP | Header | Rows | First date | Last date | Columns |
+|---|---|---|---|---|---|---|
+| OVX | 200, no redirect | `DATE,OVX` | 4,325 | 09/18/2009 | 12/01/2026 | 2 |
+| VVIX | 200, no redirect | `DATE,VVIX` | 5,158 | 03/06/2006 | 12/01/2026 | 2 |
+
+Both pass: each has the single-value layout of GVZ and SKEW, so `SYMBOL_SPECS` maps each to
+`DATE,<SYMBOL>`. At 16:04 ET both files ended at the prior trading day, like the T47 files. The
+fixtures `OVX_History.csv` and `VVIX_History.csv` under `tests/fixtures/synthetic/cboe/` copy the
+header with invented values.
+
+**Yahoo quotes (T70 implementer, 2026-12-02 about 21:10 UTC, through `yfinance` as
+`YahooSource._quote` uses it; times and counts only, no prices).** `^VVIX` returned 5-minute bars
+on each of the last five sessions, from 09:30 to 15:55 ET, and its `regularMarketTime` was
+15:56 ET that day: it ticks through the session, so VVIX has a tier-2 Yahoo `quote` feed like
+VIX9D (T55). `^OVX` returned no 5-minute bars ("possibly delisted; no price data found") and a
+`regularMarketTime` of 16:00 ET on the previous day: one print a day, like `^SKEW`, so
+`feed_completeness` would fail every session. OVX has no Yahoo feed; its brief row shows its
+Cboe value and date only.
+
+The same run returned no 5-minute bars for `^GVZ` either, and its `regularMarketTime` was 16:00
+ET the previous day. GVZ's tier-2 quote feed (T55) may therefore fail `feed_completeness`; this
+card does not change it (see the T70 PR).
 
 ## Live probe (2026-11-19, T47)
 
