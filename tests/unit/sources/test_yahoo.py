@@ -175,7 +175,8 @@ def test_module_registers_itself_on_import(config: Config, monkeypatch: pytest.M
 def test_plan_morning_has_quote_and_history_with_configured_symbols(config: Config) -> None:
     reqs = make(config).plan(JobKind.MORNING, ctx(config))
     by_ds = {r.dataset: r for r in reqs}
-    assert set(by_ds) == {"quote", "history"}  # no daily_fallback feeds in config
+    # no daily_fallback feeds in config; futures_contract is T74's contract-code request
+    assert set(by_ds) == {"quote", "history", "futures_contract"}
     assert set(by_ds["quote"].symbols) == set(config.feed_index("yahoo", "quote"))
     assert set(by_ds["history"].symbols) == set(config.feed_index("yahoo", "history"))
     assert "^TNX" in by_ds["history"].symbols
@@ -193,6 +194,7 @@ def test_plan_eod_and_backfill_include_history(config: Config) -> None:
     assert {r.dataset for r in make(config).plan(JobKind.EOD, ctx(config))} == {
         "quote",
         "history",
+        "futures_contract",  # T74
     }
     assert [r.dataset for r in make(config).plan(JobKind.BACKFILL, ctx(config))] == ["history"]
 
