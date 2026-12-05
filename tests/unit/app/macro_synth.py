@@ -30,6 +30,15 @@ _DAILY = (
     ("WTI", 72.0, 0.9, 2, "yahoo", "history", "close", "USD"),
     ("HY_OAS", 3.10, 0.03, 3, "fred", "series", "rate", "pct"),
 )
+#: T70: the other implied-volatility indices and the S&P futures (realised volatility); drawn
+#: from their own seeded walk, so adding them left every series above unchanged
+_IMPLIED = (
+    ("GVZ", 17.0, 0.5, 3, "cboe", "vix_history", "close", "index_pts"),
+    ("OVX", 34.0, 0.9, 3, "cboe", "vix_history", "close", "index_pts"),
+    ("VVIX", 92.0, 2.5, 3, "cboe", "vix_history", "close", "index_pts"),
+    ("SKEW", 140.0, 1.5, 3, "cboe", "vix_history", "close", "index_pts"),
+    ("ES_F", 5600.0, 30.0, 2, "yahoo", "history", "close", "USD"),
+)
 COT_NET = {"COT_GC_NET": 240_000, "COT_ES_NET": -60_000, "COT_ZN_NET": -700_000}
 COT_OI = {"COT_GC_OI": 520_000, "COT_ES_OI": 2_200_000, "COT_ZN_OI": 4_300_000}
 
@@ -88,6 +97,23 @@ def macro_rows(days: int = 280, weeks: int = 30, seed: int = 7) -> list[dict[str
             )
         )
         rows.append(daily("GOLD_F", d, round(gold, 2), tier=2, source="yahoo", dataset="history"))
+    walk = random.Random(seed + 70)
+    for iid, start, step, tier, source, dataset, field, unit in _IMPLIED:
+        v = start
+        for d in dates:
+            v = max(v + walk.gauss(0, step), step)
+            rows.append(
+                daily(
+                    iid,
+                    d,
+                    round(v, 4),
+                    tier=tier,
+                    source=source,
+                    dataset=dataset,
+                    field=field,
+                    unit=unit,
+                )
+            )
     for k, d in enumerate(tuesdays(weeks)):
         for iid, base in COT_NET.items():
             rows.append(

@@ -64,7 +64,8 @@ def _single(symbol: str) -> SymbolSpec:
 
 _OHLC_SPEC = SymbolSpec(header=OHLC, value_column="CLOSE")
 
-#: Layouts confirmed by the live probe on 2026-11-19 (docs/sources/cboe.md).
+#: Layouts confirmed by the live probes on 2026-11-19 (T47) and 2026-12-02 (T70, OVX and VVIX),
+#: recorded in docs/sources/cboe.md.
 SYMBOL_SPECS: dict[str, SymbolSpec] = {
     "VIX": _OHLC_SPEC,
     "VIX9D": _OHLC_SPEC,
@@ -73,6 +74,8 @@ SYMBOL_SPECS: dict[str, SymbolSpec] = {
     "VXN": _OHLC_SPEC,
     "GVZ": _single("GVZ"),
     "SKEW": _single("SKEW"),
+    "OVX": _single("OVX"),
+    "VVIX": _single("VVIX"),
 }
 
 
