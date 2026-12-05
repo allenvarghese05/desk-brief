@@ -108,6 +108,31 @@ Own-market bases and ranking (P-024, T61)
   on ``ingested_at``: a print first stored after it is new even if dated earlier (FRED's
   day-late series), once; it must belong to a later trading day, or the same day at a later
   instant. ``unranked_reason`` says why not. The brief scores sigma only for rankable changes.
+
+Futures contract rolls (P-027, P-029, card T74)
+-----------------------------------------------
+Yahoo's continuous futures (``ES=F``) move from one dated contract to the next with no marker,
+so a change across a roll is partly the calendar spread. The morning and eod runs record the
+contract code Yahoo names (``futures_contracts``). The code and the live quote switch first;
+Yahoo's continuous *daily close* can stay on the old contract for up to two more sessions (T74
+live probe), so a code cannot date a bar. Instead each switch gets a window of ET dates
+(:func:`_contract_roll`):
+
+* **rows read** (:func:`contract_rows`): the future's rows with a non-null code and
+  ``ingested_at <= report_time`` whose ET date (``et_date(ingested_at)``) is on or after the date
+  ``ROLL_LAG_SESSIONS + 1`` XNYS sessions before ``p0``, plus the latest such row before that
+  date; ordered by ``ingested_at``, then ``fetch_id``. Nulls are ignored; no other lookback;
+* a **switch** is a row whose code differs from the previous row's;
+* its **window** starts at the last old-code row's ET date if that row was recorded before
+  16:00 ET that day, else the next *calendar* day (the eod run records a quote on an XNYS
+  holiday while CME trades) (:func:`roll_window_start`); it ends :data:`ROLL_LAG_SESSIONS`
+  XNYS sessions after the switch row's first bar session (its ET date if a session and before
+  the close, else the next XNYS session; :func:`first_bar_session`);
+* an ``ok`` change of a future with both ends from Yahoo, from ``p0`` to ``p1`` (ET dates, not
+  necessarily sessions; a quote, any interval outside ``OFFICIAL_INTERVALS``, takes its fetch's
+  ET date) is ``"contract roll"`` when ``p0 < end`` and ``p1 >= start`` for any window;
+* with no switch among the rows read (including no code at all: bars from before T74's first
+  run) the change is left as it was. A change a builder already left unranked keeps its reason.
 """
 
 from __future__ import annotations
@@ -117,13 +142,22 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache
+from itertools import pairwise
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import duckdb
 import pandas as pd
 
-from deskbrief.calendars import Calendar, ExchangeCalendar, is_business_day, prev_business_day
+from deskbrief.calendars import (
+    Calendar,
+    ExchangeCalendar,
+    add_business_days,
+    is_business_day,
+    next_business_day,
+    prev_business_day,
+    session_bounds_utc,
+)
 from deskbrief.schemas import current_rows
 from deskbrief.store.datasets import Datasets
 from deskbrief.store.duck import DAILY_CLOSE_FIELDS
@@ -144,6 +178,13 @@ BASELINE_LOOKBACK_DAYS = 100
 
 #: decimals kept in a computed change (see :func:`measure`)
 CHANGE_DECIMALS = 9
+
+#: P-029 (T74): a contract-code switch's window ends this many XNYS sessions after the switch
+#: row's first bar session. Yahoo's continuous daily close followed the code by up to two
+#: sessions in the rolls the T74 probe saw (``docs/sources/yahoo.md``); a later card may tune it.
+ROLL_LAG_SESSIONS = 2
+#: ``ChangeRow.unranked_reason`` of a change across a futures contract roll (T74)
+ROLL_REASON = "contract roll"
 
 BASIS_NYSE_CLOSE = "previous NYSE close"
 BASIS_OFFICIAL = "previous official value"
@@ -607,6 +648,10 @@ def overnight_changes(
             and _session_day(last) < report_date
         ):
             ch = _home_close_missing(ch, home, report_date)
+        if _may_roll(ch):
+            assert ch.previous is not None
+            rows = contract_rows(duck, last.instrument_id, _value_day(ch.previous), report_time)
+            ch = _contract_roll(ch, rows)
         out.append(_ranked(ch, shown.get(last.instrument_id), since, first))
     return tuple(out)
 
@@ -856,6 +901,109 @@ def _first_stored(
         if key in wanted:
             out[key] = first
     return out
+
+
+#: one recorded code: (contract, ingested_at aware UTC), in read order
+ContractRow = tuple[str, datetime]
+
+
+def contract_rows(
+    duck: duckdb.DuckDBPyConnection, instrument_id: str, p0: date, at: datetime
+) -> list[ContractRow]:
+    """The recorded codes one change's roll test reads (P-029, T74), point-in-time at ``at``.
+
+    Rows of ``futures_contracts`` for ``instrument_id`` with a non-null ``contract`` and
+    ``ingested_at <= at`` whose ET date (``et_date(ingested_at)``) is on or after the date
+    ``ROLL_LAG_SESSIONS + 1`` XNYS sessions before ``p0``, plus the latest such row before that
+    date (so the previous code is known). Ordered by ``ingested_at``, then ``fetch_id``.
+    """
+    since = add_business_days("XNYS", p0, -(ROLL_LAG_SESSIONS + 1))
+    sql = (  # constants only; every value is a bound parameter
+        "WITH r AS (SELECT contract, ingested_at, fetch_id, "
+        "CAST(timezone('America/New_York', ingested_at) AS DATE) AS d FROM futures_contracts "
+        "WHERE instrument_id = ? AND contract IS NOT NULL AND ingested_at <= ?) "
+        "SELECT contract, ingested_at, fetch_id FROM ("
+        "SELECT contract, ingested_at, fetch_id FROM r WHERE d >= ? "
+        "UNION ALL (SELECT contract, ingested_at, fetch_id FROM r WHERE d < ? "
+        "ORDER BY ingested_at DESC, fetch_id DESC LIMIT 1)) ORDER BY ingested_at, fetch_id"
+    )
+    params = [instrument_id, ensure_utc(at), since, since]
+    return [(str(c), ensure_utc(t)) for c, t, _ in duck.execute(sql, params).fetchall()]
+
+
+def _before_close(at: datetime) -> date | None:
+    """``at``'s ET date when it is an XNYS session and ``at`` is before its close (early closes
+    honoured); None otherwise."""
+    at = ensure_utc(at)
+    day = et_date(at)
+    bounds = session_bounds_utc(day)
+    return day if bounds is not None and at < bounds[1] else None
+
+
+def first_bar_session(at: datetime) -> date:
+    """The first XNYS session whose daily close a code recorded at ``at`` could describe: its ET
+    date if that is a session and ``at`` is before the close, else the next XNYS session."""
+    return _before_close(at) or next_business_day("XNYS", et_date(at))
+
+
+def roll_window_start(old_at: datetime) -> date:
+    """The first ET date a value could carry the new contract, from the last old-code row: its
+    own ET date if it was recorded before 16:00 ET that day (any day: a manual run on a weekend or
+    holiday morning, then a new-code eod row the same day), else the next *calendar* day (the eod
+    run, 17:30 to 18:30 ET, records a quote on an XNYS holiday or weekend while CME trades)."""
+    local = to_et(ensure_utc(old_at))
+    day = local.date()
+    return day if f"{local:%H:%M}" < US_CLOSE_HHMM else day + timedelta(days=1)
+
+
+def roll_windows(rows: Sequence[ContractRow]) -> list[tuple[date, date]]:
+    """``[start, end]`` ET-date windows of the code switches in ``rows`` (read order). The first
+    row has no previous row, so it is never a switch."""
+    out: list[tuple[date, date]] = []
+    for (old, old_at), (new, new_at) in pairwise(rows):
+        if new != old:
+            end = add_business_days("XNYS", first_bar_session(new_at), ROLL_LAG_SESSIONS)
+            out.append((roll_window_start(old_at), end))
+    return out
+
+
+def _value_day(row: ValueRow) -> date:
+    """A value's ET date for the roll rule: a dated row's own date; a quote's fetch ET date
+    (``et_date(ingested_at)``), since its ``as_of`` is market time and may fall on another day."""
+    if row.interval in OFFICIAL_INTERVALS:
+        return _et(row)
+    return et_date(row.ingested_at)
+
+
+#: the source whose continuous futures the recorded codes describe (T74)
+ROLL_SOURCE = "yahoo"
+
+
+def _may_roll(ch: ChangeRow) -> bool:
+    """An ``ok`` change of a future, both ends from Yahoo (a FRED spot value on the same
+    instrument is never a contract), that no builder has already left unranked."""
+    return (
+        ch.status == "ok"
+        and ch.previous is not None
+        and ch.unranked_reason is None
+        and ch.last.kind == "future"
+        and ch.last.source == ROLL_SOURCE
+        and ch.previous.source == ROLL_SOURCE
+    )
+
+
+def _contract_roll(ch: ChangeRow, rows: Sequence[ContractRow]) -> ChangeRow:
+    """Mark ``ch`` ``"contract roll"`` when it overlaps a switch window in ``rows`` (P-029):
+    ``p0 < end`` and ``p1 >= start``. Anything else is left as it is: a change with no number or
+    another status, one a builder already left unranked, a non-future, and no switch."""
+    if not _may_roll(ch):
+        return ch
+    assert ch.previous is not None
+    p0, p1 = _value_day(ch.previous), _value_day(ch.last)
+    for start, end in roll_windows(rows):
+        if p0 < end and p1 >= start:
+            return replace(ch, unranked_reason=ROLL_REASON, rankable=False)
+    return ch
 
 
 def _ranked(

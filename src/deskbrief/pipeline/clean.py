@@ -7,6 +7,12 @@ A run buffers every table's rows in memory and :meth:`RunBuffer.flush` writes ea
 never blocks the others. If the process dies before the flush, nothing clean is written, but
 ``raw/`` already holds every fetched response and :func:`rebuild` re-creates the clean layer.
 
+``events`` and ``filings`` are written per replace scope (:data:`SCOPED_TABLES`).
+``futures_contracts`` (T74) is append-only history (:data:`APPEND_TABLES`): each clean fetch's
+rows are buffered once (a fetch id added twice is refused) and land in one file, since one fetch
+has one ``ingested_at`` and the partition is its ET date. The schema checks key uniqueness
+within a written frame only, so this buffer is what keeps a fetch from being written twice.
+
 Rebuild writes a complete new ``clean/v{N+1}/`` from ``raw/`` (sidecars + bodies) and only then
 flips ``clean/_CURRENT``; readers therefore never see a half-built version. The sidecar does
 not record ``target_date``, ``window`` or the content type, so a rebuilt ``RawResponse`` has
@@ -41,6 +47,7 @@ from deskbrief.pipeline.manifest import CheckIssue
 from deskbrief.schemas import (
     EVENTS_NATURAL_KEY,
     FILINGS_NATURAL_KEY,
+    FUTURES_CONTRACTS_NATURAL_KEY,
     REPLACE_SCOPE,
     columns,
     empty_frame,
@@ -199,17 +206,18 @@ class TableCleanResult:
         return self.reason is None
 
 
-#: natural key of each scoped table, unique within one run (``schemas`` writer rules)
+#: natural key of each table source's table, unique within one run (``schemas`` writer rules)
 NATURAL_KEYS: dict[str, tuple[str, ...]] = {
     "events": EVENTS_NATURAL_KEY,
     "filings": FILINGS_NATURAL_KEY,
+    "futures_contracts": FUTURES_CONTRACTS_NATURAL_KEY,
 }
 
 
 def clean_table_response(
     source: TableSource, raw: RawResponse, run_id: str, table: TableName
 ) -> TableCleanResult:
-    """``parse_table`` -> lineage -> validate, for a fetch that feeds ``events``/``filings``.
+    """``parse_table`` -> lineage -> validate, for a fetch that feeds a table (``TableName``).
 
     Never raises. Like :func:`clean_response`, any failure quarantines the whole fetch and keeps
     none of its rows: ``ParseError`` -> ``parse_error``; a frame with the wrong columns, rows
@@ -238,7 +246,8 @@ def clean_table_response(
         if bool(wrong.any()):
             detail = f"rows must carry source {req.source!r} and dataset {req.dataset!r}"
             return TableCleanResult(empty, "schema_invalid", detail, n_rows)
-        key = list(NATURAL_KEYS[table])
+        # lineage columns are one value per fetch, so the key within a fetch is the rest of it
+        key = [c for c in NATURAL_KEYS[table] if c not in TABLE_LINEAGE_COLUMNS]
         if bool(parsed.duplicated(subset=key).any()):
             detail = f"natural key {tuple(key)} appears more than once in one fetch"
             return TableCleanResult(empty, "schema_invalid", detail, n_rows)
@@ -271,6 +280,8 @@ _ROW_TABLES = ("quarantine", "source_log", "dq_results")
 _FRAME_TABLES = ("dq_results", "revisions", "crosscheck_results")
 #: tables written whole per replace scope, all or nothing per run (card T65)
 SCOPED_TABLES: tuple[TableName, ...] = ("events", "filings")
+#: append-only tables (T74): no replace scope; every clean fetch's rows are written, once
+APPEND_TABLES: tuple[TableName, ...] = ("futures_contracts",)
 
 
 @dataclass
@@ -292,6 +303,8 @@ class RunBuffer:
         self.dq_index: dict[tuple[str, str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
         self._table_rows: dict[str, list[pd.DataFrame]] = defaultdict(list)
         self._tainted: dict[str, set[tuple[Any, ...]]] = defaultdict(set)
+        #: append-only table -> fetch id -> that fetch's rows (T74: each fetch written once)
+        self._appended: dict[str, dict[str, pd.DataFrame]] = defaultdict(dict)
         #: scopes held back at flush time, as "table (scope values): why" (card T65)
         self.withheld: list[str] = []
 
@@ -312,7 +325,23 @@ class RunBuffer:
             self._frames[table].append(df)
 
     def add_table_rows(self, table: TableName, df: pd.DataFrame) -> None:
-        """Buffer the validated rows of one clean ``events``/``filings`` fetch (card T65)."""
+        """Buffer the validated rows of one clean table fetch (cards T65, T74).
+
+        An append-only table (:data:`APPEND_TABLES`) takes each fetch once: a frame must hold one
+        fetch's rows, and a fetch id already buffered is refused (``ValueError``), so no fetch is
+        ever written twice.
+        """
+        if table in APPEND_TABLES:
+            if df.empty:
+                return
+            fetch_ids = set(df["fetch_id"])
+            if len(fetch_ids) != 1:
+                raise ValueError(f"{table}: one fetch per frame, got {len(fetch_ids)}")
+            fetch_id = str(fetch_ids.pop())
+            if fetch_id in self._appended[table]:
+                raise ValueError(f"{table}: fetch {fetch_id} is already buffered")
+            self._appended[table][fetch_id] = df
+            return
         if table not in SCOPED_TABLES:
             raise ValueError(f"{table!r} is not a scoped table")
         if not df.empty:
@@ -328,10 +357,17 @@ class RunBuffer:
     def table_rows(self, table: TableName) -> pd.DataFrame:
         """The rows of ``table`` this run will write: complete scopes only, keys unique.
 
+        An append-only table writes every buffered fetch, each once.
+
         Writer rules (``schemas`` module docstring): a scope that a failed or quarantined fetch
         feeds is withheld whole; so is a scope in which a natural key appears twice (two fetches
         disagreeing about one key is a writer bug, and half a scope must never be written).
         """
+        if table in APPEND_TABLES:
+            fetched = list(self._appended[table].values())
+            if not fetched:
+                return empty_frame(table)
+            return pd.concat(fetched, ignore_index=True) if len(fetched) > 1 else fetched[0]
         pieces = [f for f in self._table_rows[table] if not f.empty]
         if not pieces:
             return empty_frame(table)
@@ -424,7 +460,7 @@ class RunBuffer:
             if only is not None and table not in only:
                 continue
             parts.extend(self._table_partitions(table))
-        for scoped in SCOPED_TABLES:
+        for scoped in (*SCOPED_TABLES, *APPEND_TABLES):
             if only is not None and scoped not in only:
                 continue
             rows = self.table_rows(scoped)

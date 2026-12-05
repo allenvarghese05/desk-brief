@@ -62,6 +62,7 @@ from deskbrief.models import (
 )
 from deskbrief.pipeline.catchup import CATCHUP_TIME_BUDGET, missed_dates, split_catchup
 from deskbrief.pipeline.clean import (
+    APPEND_TABLES,
     SCOPED_TABLES,
     RunBuffer,
     clean_response,
@@ -94,9 +95,10 @@ from deskbrief.timeutil import Clock, et_date, utc_now
 #: A failed flush of one of these loses data (raw may still hold it): the run is ``failed`` so
 #: catch-up treats the date as missed (spec §2.4 item 5). A lost dq_results partition degrades.
 _DATA_TABLES = frozenset({"observations", "source_log", "quarantine"})
-#: flushed with the data tables; a lost ``events``/``filings`` partition degrades the run (raw
-#: still holds the response and the next run fetches the scope again), it does not fail it
-_FIRST_FLUSH = _DATA_TABLES | frozenset(SCOPED_TABLES)
+#: flushed with the data tables; a lost ``events``/``filings``/``futures_contracts`` partition
+#: degrades the run (raw still holds the response and the next run fetches the scope or the
+#: contract code again), it does not fail it
+_FIRST_FLUSH = _DATA_TABLES | frozenset(SCOPED_TABLES) | frozenset(APPEND_TABLES)
 #: flushed right after the checks hook (before serving/report/notify), so the runner's own DQ
 #: rows and the hook's rows share one file and later hooks can read them
 _CHECK_FLUSH = frozenset({"dq_results", "revisions", "crosscheck_results"})
@@ -248,11 +250,13 @@ def _drop_stale_table_requests(
     pending: list[tuple[FetchRequest, TableName | None]],
     manifest: RunManifest,
 ) -> list[tuple[FetchRequest, TableName | None]]:
-    """Leave out ``events``/``filings`` requests when the target date is not today (ET).
+    """Leave out table requests (``events``, ``filings``, ``futures_contracts``) when the target
+    date is not today (ET).
 
     Those tables hold the calendar and filings as of today and each run replaces their scopes,
-    so a manual run for a past date would replace today's rows with an old window. Nothing is
-    fetched or logged for them, so the stored rows stay current.
+    so a manual run for a past date would replace today's rows with an old window. A contract
+    code is a fact about today's fetch, so a catch-up run for a past date records none (T74).
+    Nothing is fetched or logged for them, so the stored rows stay current.
     """
     today = et_date(ctx.now_utc)
     if ctx.target_date == today:
@@ -262,7 +266,7 @@ def _drop_stale_table_requests(
     ]
     if len(kept) < len(pending):
         note = (
-            f"{source.name}: events/filings not fetched, target date "
+            f"{source.name}: events/filings/futures_contracts not fetched, target date "
             f"{ctx.target_date.isoformat()} is not today (ET {today.isoformat()})"
         )
         manifest.notes.append(note)
