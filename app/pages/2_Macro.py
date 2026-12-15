@@ -1,8 +1,9 @@
 """Macro desk (T54, P-021; P-022 template since T59): volatility term structure, the curve and
 2s10s, gold against real yields, cross-asset correlations and CFTC positioning on one page.
 
-Five blocks under the page heading, whose control is the chart range (3M to All): the VIX term
-structure and the Treasury curve (its change by tenor and 2s10s, one tab each); gold against the
+Five blocks under the page heading, whose control is the chart range (3M to All): implied
+volatility (the VIX term structure, and since T70 implied volatility across assets, one tab
+each) and the Treasury curve (its change by tenor and 2s10s, one tab each); gold against the
 real yield and CFTC positioning (one tab per market); the correlation heatmap at full width;
 then the page footer with the display mode and the glyph legend.
 
@@ -118,8 +119,15 @@ with ctx.controls:  # type: ignore[attr-defined]
     )  # fmt: skip
 
 left, right = st.columns(2, gap="small")
-with left, _kit.card("mx-vix", "VIX term structure · 9D, 30D, 3M, 6M"):
-    _panel("vix", macro.vix_term(bars))
+with left, _kit.card("mx-vix", "Implied volatility · VIX term structure and across assets"):
+    # T70: a tab, not a seventh block (P-022 allows six); depth in tabs, not down the page
+    term, assets = st.tabs(["VIX term structure", "Across assets"])
+    with term:
+        _html('<div class="db-ct-note">VIX term structure · 9D, 30D, 3M, 6M</div>')
+        _panel("vix", macro.vix_term(bars))
+    with assets:
+        _html('<div class="db-ct-note">Implied volatility across assets · beside realised</div>')
+        _panel("ivol", macro.implied_vol(bars))
 with right, _kit.card("mx-curve", "Treasury curve · change by tenor and 2s10s"):
     by_tenor, s2s10s = st.tabs(["Change by tenor", "2s10s"])
     with by_tenor:

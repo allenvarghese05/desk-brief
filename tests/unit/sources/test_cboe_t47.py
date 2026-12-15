@@ -39,6 +39,9 @@ from weekly_synth import ctx_at, write
 ROOT = Path(__file__).resolve().parents[3]
 FIX = ROOT / "tests" / "fixtures" / "synthetic" / "cboe"
 NEW = ("VIX9D", "VIX3M", "VIX6M", "VXN", "GVZ", "SKEW")
+#: added by T70 after T47 (tested in test_cboe_t70.py); planned after T47's symbols
+T70 = ("OVX", "VVIX")
+PLANNED = ("VIX", *NEW, *T70)
 #: layout seen at the live probe (2026-11-19): header and the column emitted as close
 LAYOUT = {
     "VIX9D": ("DATE,OPEN,HIGH,LOW,CLOSE", "CLOSE"),
@@ -130,7 +133,7 @@ def test_vix_url_unchanged_and_urls_follow_the_symbol() -> None:
 
 def test_plan_is_one_request_per_symbol_with_vix_unchanged(src: CboeSource, config: Config) -> None:
     reqs = src.plan(JobKind.EOD, ctx_for(config))
-    assert [r.symbols for r in reqs] == [(s,) for s in ("VIX", *NEW)]
+    assert [r.symbols for r in reqs] == [(s,) for s in PLANNED]
     assert all(r.params == {"lookback_days": "10"} and r.target_date == TARGET for r in reqs)
     assert src.plan(JobKind.INTRADAY, ctx_for(config)) == []
 
@@ -140,11 +143,11 @@ def test_plan_skips_a_configured_symbol_without_a_layout(config: Config) -> None
     inst = data["instruments"][-1]
     inst["feeds"] = [
         *inst["feeds"],
-        {"source": "cboe", "dataset": DATASET, "symbol": "OVX", "tier": 3},
+        {"source": "cboe", "dataset": DATASET, "symbol": "NOLAYOUT", "tier": 3},
     ]
     reqs = CboeSource(Config.model_validate(data)).plan(JobKind.EOD, ctx_for(config))
-    assert "OVX" not in {r.symbols[0] for r in reqs}
-    assert len(reqs) == 7
+    assert "NOLAYOUT" not in {r.symbols[0] for r in reqs}
+    assert len(reqs) == len(PLANNED)
 
 
 def test_cboe_has_range_support(src: CboeSource) -> None:
@@ -154,7 +157,7 @@ def test_cboe_has_range_support(src: CboeSource) -> None:
 def test_plan_range_two_years_is_one_request_per_symbol(src: CboeSource, config: Config) -> None:
     start, end = date(2024, 11, 18), date(2026, 11, 18)
     reqs = src.plan_range(start, end, ctx_for(config, JobKind.HISTORY))
-    assert len(reqs) == 7
+    assert len(reqs) == len(PLANNED)
     for r in reqs:
         assert r.params == {"start": "2024-11-18", "end": "2026-11-18"}
         assert r.target_date == end
@@ -245,20 +248,20 @@ def test_malformed_skew_raises(src: CboeSource, body: bytes) -> None:
 
 def test_unknown_symbol_in_request_raises(src: CboeSource) -> None:
     with pytest.raises(ParseError, match="no layout"):
-        src.parse(raw_for("OVX", b"DATE,OVX\n11/18/2026,30.0\n"))
+        src.parse(raw_for("NOLAYOUT", b"DATE,NOLAYOUT\n11/18/2026,30.0\n"))
 
 
 def test_fetch_uses_each_symbols_file(src: CboeSource, config: Config) -> None:
     reqs = src.plan(JobKind.EOD, ctx_for(config))
     with respx.mock(assert_all_called=True) as mock:
-        for symbol in ("VIX", *NEW):
-            body = fixture(symbol) if symbol in NEW else (FIX / "VIX_History.csv").read_bytes()
+        for symbol in PLANNED:
+            body = fixture(symbol)
             mock.get(url_for(symbol)).respond(200, content=body)
         with DefaultHttpClient(config.sources) as http:
             raws = [src.fetch(r, http) for r in reqs]
     assert all(r.ok for r in raws)
     by_symbol = {r.request.symbols[0]: src.parse(r) for r in raws}
-    assert set(by_symbol) == {"VIX", *NEW}
+    assert set(by_symbol) == set(PLANNED)
     assert by_symbol["SKEW"].sort_values("as_of")["value"].iloc[-1] == pytest.approx(141.8)
 
 

@@ -357,7 +357,8 @@ def test_macro_rows_cover_the_page() -> None:
     from app.components.macro import ALL_IDS
 
     stored = {r["instrument_id"] for r in macro_rows(3, 1)}
-    assert set(ALL_IDS) - stored == {"GLD"}  # gold comes from futures in the fixture
+    # gold and oil come from futures in the fixture; their ETF proxies are the fallbacks
+    assert set(ALL_IDS) - stored == {"GLD", "USO"}
     assert len(business_days(3)) == 3
 
 
@@ -661,3 +662,172 @@ def test_gold_change_label_follows_the_gold_series(run_macro: RunMacro) -> None:
     assert cell is not None
     assert "proxy" not in cell
     assert _strip_cell(fut, "GLD vs 1M") is None
+
+
+# ---------------------------------------------------------------------------
+# T70: implied volatility across assets
+# ---------------------------------------------------------------------------
+
+IVOL = ("VIX · S&amp;P 500", "GVZ · Gold", "OVX · Oil", "VVIX · VIX", "SKEW · S&amp;P tail")
+
+
+def _daily_bars(values: list[float], end: date = FRI, **kw: Any) -> pd.DataFrame:
+    """Bars on the last ``len(values)`` weekdays up to ``end`` (SYNTHETIC values)."""
+    return _bars(values, **kw).assign(d=pd.to_datetime(business_days(len(values), end)))
+
+
+def test_implied_vol_panel_shows_every_index(run_macro: RunMacro) -> None:
+    at = run_macro("hosted", rows=macro_rows(280, 12))
+    assert not at.exception
+    text = page(at)
+    assert "Implied volatility across assets · beside realised" in text
+    assert [tab.label for tab in at.tabs][:2] == ["VIX term structure", "Across assets"]
+    for name in IVOL:
+        r = row(at, name)
+        assert r.count('class="db-fig"') >= 4, name  # level, 1W, 1M, 1Y percentile
+    for name in IVOL[:4]:  # each implied vol sits beside its underlying's realised vol
+        assert "20-day realised volatility of" in row(at, name), name
+    assert "20-day realised volatility of S&amp;P 500 e-mini futures" in row(at, IVOL[0])
+    assert "20-day realised volatility of gold futures" in row(at, IVOL[1])
+    assert "20-day realised volatility of WTI crude futures" in row(at, IVOL[2])
+    assert "20-day realised volatility of VIX daily closes" in row(at, IVOL[3])
+    assert "not a volatility" in row(at, IVOL[4])  # SKEW has no realised counterpart
+    assert at.button(key=mx("ivol", "OVX")).label == "Open OVX · Oil on Markets"
+    cap = next(c.value for c in at.caption if c.value.startswith("Cboe implied volatility"))
+    assert "cboe" in cap
+    assert "13 Nov 2026" in cap
+
+
+def test_a_missing_index_shows_no_data_never_zero(run_macro: RunMacro) -> None:
+    rows = [r for r in macro_rows(280, 12) if r["instrument_id"] not in ("OVX", "VVIX")]
+    at = run_macro("hosted", rows=rows)
+    assert not at.exception
+    for name in ("OVX · Oil", "VVIX · VIX"):
+        with pytest.raises(AssertionError):
+            row(at, name)  # no data: the row opens nothing, so it has no button ...
+    text = page(at)
+    for name in ("OVX · Oil", "VVIX · VIX"):  # ... but it is there, saying so
+        m = re.search(rf'<span class="db-mx-name">{re.escape(name)}</span>(.*?)</div>', text)
+        assert m is not None, name
+        cells = m.group(1)
+        assert "no data" in cells
+        assert not re.search(r'db-val[^"]*">[+−]?0(\.0+)?<', cells)  # never a zero
+    # OVX's underlying is stored, so its realised vol still shows; VVIX's is VIX itself
+    assert "20-day realised volatility of WTI" in re.search(
+        r"OVX · Oil</span>(.*?)</div>", text
+    ).group(1)  # type: ignore[union-attr]
+
+
+def test_implied_vol_with_nothing_stored() -> None:
+    from app.components.macro import implied_vol
+
+    panel = implied_vol({})
+    assert panel.table is not None
+    assert [iid for iid, _, _ in panel.table.rows] == ["", "", "", "", ""]
+    assert all("no data" in html for _, _, html in panel.table.rows)
+    assert "0.00" not in "".join(html for _, _, html in panel.table.rows)
+    assert panel.caption == ""
+
+
+def test_percentile_uses_only_stored_closes_of_the_past_year() -> None:
+    from app.components.macro import PCTILE_DAYS, percentile, point
+
+    # SYNTHETIC: 300 weekdays (over a year) of 1, 2, ..., 300; the oldest ~40 fall outside
+    frame = _daily_bars([float(v) for v in range(1, 301)])
+    p = point(frame)
+    assert p is not None
+    assert p.value == 300.0
+    got = percentile(frame, p)
+    assert got is not None
+    rank, win = got
+    start = p.d - timedelta(days=PCTILE_DAYS)
+    assert win["d"].dt.date.min() > start  # nothing older than a year
+    assert len(win) == len(frame[frame["d"].dt.date > start])
+    assert rank == pytest.approx((len(win) - 0.5) / len(win) * 100)  # the year's high
+    # a far older, higher close cannot move it: only the past year counts
+    older = pd.concat(
+        [_daily_bars([999.0], end=frame["d"].iloc[0].date() - timedelta(days=3)), frame]
+    )
+    assert percentile(older, p)[0] == rank  # type: ignore[index]
+    # a stored low today ranks at the bottom; ties count half
+    low = frame.assign(close=frame["close"].where(frame["d"] != frame["d"].iloc[-1], 0.5))
+    lp = point(low)
+    assert lp is not None
+    assert percentile(low, lp)[0] == pytest.approx(0.5 / len(win) * 100)  # type: ignore[index]
+    flat = frame.assign(close=7.0)
+    fp = point(flat)
+    assert fp is not None
+    assert percentile(flat, fp)[0] == pytest.approx(50.0)  # type: ignore[index]
+
+
+def test_percentile_needs_a_year_of_history() -> None:
+    from app.components.macro import IMPLIED, implied_vol, percentile, point
+
+    short = _daily_bars([20.0 + i % 3 for i in range(120)])  # about six months
+    p = point(short)
+    assert p is not None
+    assert percentile(short, p) is None
+    bars = {iid: short for iid, _, _ in IMPLIED}
+    panel = implied_vol(bars)
+    assert panel.table is not None
+    assert all("needs 1Y" in html for _, _, html in panel.table.rows)
+
+
+def test_realised_vol_matches_the_tearsheet() -> None:
+    """One realised volatility per market (P-026): the panel's figure is the tearsheet's."""
+    import math as _math
+    import random
+
+    from app.components import tearsheet
+    from app.components.macro import realised_vol
+
+    rng = random.Random(70)
+    vals, v = [], 5600.0
+    for _ in range(60):
+        v *= 1 + rng.gauss(0, 0.01)
+        vals.append(round(v, 2))
+    frame = _daily_bars(vals, unit="USD", source="yahoo", tier=2)
+    got = realised_vol(frame)
+    assert got is not None
+    vol, used, skipped = got
+    want = float(tearsheet._moves(frame).tail(tearsheet.VOL_DAYS).std()) * _math.sqrt(252)
+    assert vol == pytest.approx(want)
+    assert len(used) == tearsheet.VOL_DAYS + 1
+    assert not skipped
+    # a hole of more than five business days: the move across it is left out, as there
+    holed = frame.drop(index=range(45, 52)).reset_index(drop=True)
+    got = realised_vol(holed)
+    assert got is not None
+    want = float(tearsheet._moves(holed).tail(tearsheet.VOL_DAYS).std()) * _math.sqrt(252)
+    assert got[0] == pytest.approx(want)
+    assert got[2]  # and the figure says so
+    assert realised_vol(frame.head(20)) is None  # 19 moves are not 20-day volatility
+
+
+def test_realised_falls_back_to_the_proxy_and_says_so() -> None:
+    from app.components.macro import implied_vol, mark_proxies
+
+    vals = [100.0 + (i % 5) for i in range(40)]
+    bars = mark_proxies(
+        {"GVZ": _daily_bars(vals), "GLD": _daily_bars(vals, unit="USD", source="yahoo", tier=2)},
+        frozenset({"GLD"}),
+    )
+    panel = implied_vol(bars)
+    assert panel.table is not None
+    gvz = next(html for iid, _, html in panel.table.rows if iid == "GVZ")
+    assert "realised volatility of GLD daily closes" in gvz
+    assert 'class="db-flag">proxy<' in gvz
+
+
+def test_implied_vol_hosted_never_reads_tier1(run_macro: RunMacro) -> None:
+    """Hosted mode shows only the tiers it allows: with ES futures absent, the S&P's realised
+    volatility would come from tier-1 SPY bars, which hosted mode never reads."""
+    rows = [r for r in _tier1_only_spy() if r["instrument_id"] != "ES_F"]
+    hosted = row(run_macro("hosted", rows=rows, base=False), IVOL[0])
+    assert "alpaca" not in hosted
+    assert 'data-tier="1"' not in hosted
+    assert "no S&amp;P 500 e-mini futures or SPY closes" in hosted  # tier-1 SPY is not read
+    local = row(run_macro("local", rows=rows, base=False), IVOL[0])
+    assert 'data-tier="1"' in local
+    assert "alpaca" in local
+    assert "realised volatility of SPY daily closes" in local
