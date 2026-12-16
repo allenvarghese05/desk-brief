@@ -125,3 +125,183 @@ Run once locally; do not commit the responses (commercial provider data):
    `rate_per_min: 180`.
 
 Record the date, HTTP statuses and any surprises in the PR and update this file.
+
+## 23/5 trading (card T71, probe only)
+
+From 6 December 2026 US stocks and ETFs trade 23 hours a day, five days a week. The first
+overnight session opened at 21:00 ET on Sunday 6 December, under trade date Monday 7 December.
+Five exchanges run an overnight session: Nasdaq, NYSE Arca, Cboe EDGX, MEMX and 24X. The NYSE
+itself, NYSE American, NYSE National and NYSE Texas keep their old hours [ARCA]. The SIPs
+carry quotes and trades from 21:00 Sunday to 20:00 Friday, with a pause from 20:00 to 21:00
+[ARCA; SEC-SIP]. The FINRA trade reporting facilities run the same hours [FINRA].
+
+Ruling P-026 stands: the base of every overnight move is still the official 16:00 close (T61),
+and an overnight price is never ranked and never a base. This section records facts only. It
+changes no pipeline code.
+
+### Session hours (ET)
+
+| Session | Hours | Runs | Sources |
+|---|---|---|---|
+| Overnight | 21:00 to 04:00 | Sunday to Thursday nights | [ARCA] [CBOE] [MEMX] [NDAQ] [24X] |
+| Pre-market (NYSE Arca "Early") | 04:00 to 09:30 | Monday to Friday | [ARCA] [CBOE] |
+| Core (regular) | 09:30 to 16:00 | Monday to Friday | [ARCA] [CBOE] [FINRA] |
+| Late (post-market) | 16:00 to 20:00 | Monday to Friday | [ARCA] [CBOE] |
+| Pause | 20:00 to 21:00 | Monday to Thursday | [ARCA] [CBOE] [MEMX] [FINRA] |
+
+* The trading week runs from 21:00 Sunday to 20:00 Friday. No session runs on Friday or
+  Saturday night [ARCA] [CBOE] [24X] [FINRA].
+* The overnight session has no opening auction. The pre-market still opens at 04:00 with
+  NYSE Arca's Early Open Auction [ARCA]. Nasdaq cancels orders still open at 04:00 [NDAQ].
+* Some news reports say Nasdaq's night session ends at 03:55, followed by a five-minute
+  transition. None of the primary sources below says so, so this section does not rely on it.
+* NYSE Arca still publishes its Official Closing Price from the 16:00 Core Closing Auction
+  [ARCA]. That is the close T61 uses as the base.
+
+### Trade date
+
+A trade date now runs from 20:00 ET on one calendar day to 20:00 ET the next [FINRA] [ARCA].
+
+* A trade between 20:00 and midnight ET carries the **next** calendar day's trade date. On the
+  five exchanges, trading resumes at 21:00 [FINRA] [ARCA] [NDAQ] [CBOE] [MEMX]. The probe below
+  still found trades stamped in the 20:00 to 21:00 pause, on SIP and BOATS.
+* A trade from midnight to 20:00 ET carries **that** calendar day's trade date [FINRA] [ARCA]
+  [NDAQ] [MEMX].
+* Example: Sunday 6 December, 21:00 to 23:59, is trade date Monday 7 December. Monday 7
+  December, 00:00 to 04:00, is also trade date 7 December [ARCA, trade date table].
+* CAT moved its Industry Member trade date to the same 20:00-to-20:00 window from 6 December.
+  Weekends and holidays are still not trade dates: an event on one gets the next trade date
+  [CAT, section 3.1].
+
+So between 20:00 and midnight ET, the ET calendar date of a timestamp is one day earlier than
+its trade date. `timeutil.et_date` gives the calendar date, not the trade date.
+
+### Holidays: no overnight session before a full market holiday
+
+* The last session before a full holiday is the Late session of the business day before it. On
+  an early-close day the session is shortened. The next overnight session starts at 21:00 on
+  the evening of the holiday [ARCA] [MEMX].
+* The TRFs stop at 20:00 on the last business day before the holiday. They reopen at 21:00 on
+  the evening of the holiday if it falls Monday to Thursday, and at 21:00 on Sunday if it falls on
+  a Friday [FINRA].
+* A Friday or Monday holiday follows the weekend schedule [ARCA]. A Monday holiday therefore has
+  no Sunday night session, and trading resumes at 21:00 on the Monday.
+* MEMX: on an early-close day there is no overnight session for that calendar day [MEMX]. That
+  means the evening of the early-close day itself (for example Thursday 24 December, before
+  Christmas). It does not appear to rule out the session on the evening of a holiday before an
+  early close, such as Thanksgiving evening before the shortened Friday. There MEMX's holiday
+  rule ("trading will commence at 9:00 PM on the holiday evening") applies.
+* Example: Christmas Day falls on Friday 25 December 2026. The last session is NYSE Arca's Late
+  session until 17:00 on Thursday 24 December, an early close. Trading resumes with the
+  overnight session at 21:00 on Sunday 27 December [ARCA].
+
+In code terms, an evening has an overnight session only if the next calendar day is an XNYS
+session (`calendars.is_business_day("XNYS", next_day)`). That evening's trades belong to that
+next session's trade date.
+
+### What Alpaca's feeds show overnight (probe, 2026-12-15)
+
+Run by the owner on 2026-12-15 at 17:54 ET with `--night 2026-12-09`: the night from Wednesday 9
+December into trade date Thursday 10 December. The symbols were SPY, QQQ and AAPL, on the free
+plan's keys. The probe printed statuses, counts, codes and timestamps only, and no prices.
+Neither the output nor any response is committed. This summary is from the planner's
+condensation of the full output.
+
+| Feed | Historical bars / trades / quotes, 20:00 to 04:00 ET | Latest endpoints at 17:54 ET |
+|---|---|---|
+| `sip` | 200. Bars, trades and quotes from 21:00 to 03:59 in both overnight buckets for all three symbols. No bars and no quotes in the 20:00 to 21:00 pause; SPY had 2 trades stamped in it. | 403 "subscription does not permit querying recent SIP data" (the free plan's 15-minute rule, as before) |
+| `iex` | 200, but nothing overnight: no bars, trades or quotes from 20:00 to 04:00. Bars only in pre-market (first bar about 08:11 ET in this sample), core and a few just after 16:00. | 200; last trade, quote and bar from the afternoon session (exchange `V`) |
+| `boats` | 200 on the free plan. Bars, trades and quotes from 20:00 to 03:59, the pause included; exchange `B` only, tape `N`. No bars in pre-market, core or late. | 403 "subscription does not permit querying BOATS data" |
+| `overnight` | 400 "invalid feed: overnight" on every historical bars, trades and quotes request | 200: trades, quotes and bars for all three symbols, exchange `B`, last trade 03:55 to 03:59 ET and quotes at 04:00 ET (the end of that morning's overnight session) |
+
+Findings:
+
+* **Free historical SIP carries the overnight session.** The trades come from several venues.
+  The exchange codes seen were `D`, `P`, `Q`, `K`, `U`, `G` and `T`, and the conditions
+  included `@`, `T`, `I` and `F`. This repo does not map these codes to venue names. SIP data is
+  still served only once it is older than 15 minutes (latest SIP returned 403, as in the
+  existing SIP 15-minute rule above). Inferred, not tested: the probe read a night six days
+  old, so it follows from the 15-minute rule, not from the probe, that a 07:00 ET run could
+  read the night's SIP minute bars up to about 06:44 ET without the paid plan.
+* **IEX shows nothing overnight.** IEX is not an overnight venue. The `iex_latest` the morning
+  job reads at 07:00 ET is unaffected by 23/5. In this sample IEX's first pre-market bar came
+  after 08:00 ET, so at 07:00 the latest IEX trade can still be the previous afternoon's.
+* **`overnight` is a latest-only feed on the free plan.** Its latest trade, quote and bar
+  endpoints answer 200 with BOATS (`B`) data; its historical endpoints refuse the name (400).
+  Alpaca's docs say this feed is derived from BOATS, with trades delayed 15 minutes and adjusted
+  to fit the bid-ask spread [ALPACA]. That makes it an indicative figure, not a trade print.
+* **`boats` is historical-only on the free plan.** Historical BOATS answered 200 for a night
+  six days old. Alpaca's docs describe it as 15-minute delayed for the free plan [ALPACA]. BOATS
+  latest returned 403. BOATS is one alternative trading system, Blue Ocean ATS [ALPACA,
+  real-time stock data], not an exchange session. Unlike the five exchanges, it also trades in the 20:00 to 21:00 pause.
+* **How a trade is stamped across midnight.** A trade carries only an RFC 3339 UTC time `t`
+  with nanoseconds. Its fields are `c`, `i`, `p`, `s`, `t`, `x` and `z`, with no trade-date
+  field. In EST the ET calendar date changes at 05:00Z (04:00Z in EDT). Across midnight the
+  stamps simply continue: the last SIP trade before midnight was at 04:59:5xZ (23:59:5x ET on
+  the 9th) and the first after was at 05:00:0xZ (00:00:0x ET on the 10th). The trade date has
+  to be derived by the rule above.
+* **Alpaca's SIP daily bar follows the new trade date.** The 1Day SIP bar dated 10 December is
+  stamped 05:00Z, that is 00:00 ET of the 10th. For each symbol its trade count `n` came within
+  0.1 to 0.6 % of the sum of minute-bar `n` from 20:00 on the 9th to 20:00 on the 10th. It
+  fell well short of 04:00 to 20:00 on the 10th, or the calendar day of the 10th. So the
+  prior evening's overnight trades count toward the next trade date's daily bar. The small gap
+  fits Alpaca's per-condition bar rules (market data FAQ, "How are bars aggregated?"). The
+  pipeline stores no daily bars (P-003), so nothing reads this today.
+* **BOATS daily bars are stamped 20:00 ET on the prior evening.** The stamps are 01:00Z, that
+  is 20:00 ET on the evening before the bar's date. Where such a bar ends was not tested. The probe's daily-bar check sums SIP-style windows, so
+  its BOATS lines are offset by one evening and prove nothing either way.
+* The probe exited 1 because of the three `sip` latest requests. They returned 403 because
+  recent SIP data is outside the free plan, not because SIP failed overnight. Every historical
+  `sip` and `iex` request returned 200.
+
+What this means for the pipeline today: nothing breaks. The eod and backfill SIP and IEX bars
+cover only the XNYS core session (`session_bounds_utc`), and the morning job reads IEX latest,
+which has no overnight data. Any use of overnight data is left to the planner's follow-up
+ruling and the owner's decision H12. The options this probe shows are free historical SIP
+(delayed 15 minutes) and the free derived `overnight` latest feed.
+
+### Sources
+
+Each was checked on 2026-12-15.
+
+* [FINRA] FINRA Regulatory Notice 26-25, "Upcoming Extension of Trade Reporting Facility
+  Operating Hours for 23/5 Trading" (30 Nov 2026), sections "Updated TRF Definitions" (Trade
+  Date) and "Updated Transaction Reporting Timeframes" (reporting chart, Holidays):
+  https://www.finra.org/rules-guidance/notices/26-25
+* [ARCA] NYSE, "Extended-hours FAQs for members", v5.0, November 2026 (NYSE Arca Rule 7.34-E(T),
+  Regulatory Memo RM-26-08). Sections "Trading hours and support", "Will extended-hours trading
+  be available on holidays?", "Trade dates, clearing and settlement" and "Sale conditions,
+  corporate actions, market data and CAT":
+  https://www.nyse.com/publicdocs/nyse/NYSE_Extended_Hours_Trading_FAQ.pdf
+* [CBOE] Cboe, "Cboe EDGX Equities Expands Trading Hours" (effective 6 Dec 2026, trade date 7
+  Dec 2026; Table 1 sessions; trade date of overnight trades before midnight):
+  https://www.cboe.com/notices/content/?id=60738
+* [NDAQ] Nasdaq Equity Trader Alert 2026-46 (17 Aug 2026): the 21:00 to 04:00 session from 6 Dec
+  2026, the trade-date rule and the cancellation of orders open at 04:00:
+  https://www.nasdaqtrader.com/TraderNews.aspx?id=ETA2026-46
+* [MEMX] MEMX, "US Equities 23x5 FAQ" (current as of 21 Aug 2026): session, Sunday start,
+  Monday-to-Thursday pause, trade date table and holidays:
+  https://info.memxtrading.com/equities-trading-resources/23-5-faq/
+* [24X] 24X National Exchange press release, "24X National Exchange Launches 23/5 Trading,
+  Delivering on Its Vision for Around-the-Clock U.S. Equities", issued by 24 Exchange through
+  PR Newswire on 6 Dec 2026: 21:00 Sunday to 20:00 Friday, with a daily one-hour pause:
+  https://www.prnewswire.com/news-releases/24x-national-exchange-launches-235-trading-delivering-on-its-vision-for-around-the-clock-us-equities-302958666.html
+* [SEC-SIP] SEC orders approving the CTA/CQ Plan (Release 34-105779) and UTP Plan (34-105780)
+  amendments, which extend the SIPs to 23 hours a day, 5 days a week, with compliance from 6 Dec
+  2026 (91 FR 40082 and 91 FR 40058, 1 July 2026). The plans must file an amendment if they
+  miss that date. Cited in footnote 16 of
+  https://www.govinfo.gov/content/pkg/FR-2026-08-14/html/2026-16572.htm (SEC Release 34-106061).
+  The SIP hours themselves are from [ARCA], "Will Overnight Session activity be reported to the
+  consolidated tape".
+* [CAT] CAT Alert 2026-02 (23 Sep 2026), section 3.1 "Revisions to the Definition of Trade Date":
+  https://catnmsplan.com/sites/default/files/2026-09/09.23.26-CAT-Alert-2026-02.pdf
+* [ALPACA] Alpaca docs: "24/5 Trading" (the market-data plans and feeds section:
+  `overnight` for latest endpoints on the free plan, `boats` for historical) and
+  "Historical Stock Data" (the `overnight` feed is derived from BOATS, its trades are delayed
+  15 minutes and adjusted to the bid-ask spread):
+  https://docs.alpaca.markets/us/docs/245-trading-for-trading-api and
+  https://docs.alpaca.markets/us/docs/historical-stock-data-1. "Real-time Stock Data" names
+  the `boats` feed as Blue Ocean ATS:
+  https://docs.alpaca.markets/us/docs/real-time-stock-pricing-data. The bar aggregation rules per
+  trade condition are in the market data FAQ, "How are bars aggregated?":
+  https://docs.alpaca.markets/us/docs/market-data-faq
